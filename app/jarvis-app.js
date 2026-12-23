@@ -56,6 +56,7 @@ export default function JarvisApp() {
   const stopListeningRef = useRef(() => {});
   const askRef = useRef(async () => {});
   const speechFailedRef = useRef(false);
+  const committedSpeechRef = useRef("");
 
   const board = useMemo(() => new Chess(CHESS_FEN).board(), []);
 
@@ -69,7 +70,7 @@ export default function JarvisApp() {
   useEffect(() => {
     function onKeyDown(event) {
       if (event.repeat) return;
-      if (event.getModifierState?.("AltGraph")) return;
+      if (event.key === "AltGraph") return;
       const shortcutKey = event.key === "Alt" || event.key === "Control";
       if (shortcutKey && event.altKey && event.ctrlKey) {
         event.preventDefault();
@@ -79,16 +80,23 @@ export default function JarvisApp() {
     }
     function onKeyUp(event) {
       if (!holdRef.current) return;
-      if (event.key === "Alt" || event.key === "Control") {
+      if (event.key === "Alt" || event.key === "Control" || event.key === "AltGraph") {
         holdRef.current = false;
         stopListeningRef.current(true);
       }
     }
+    function onWindowBlur() {
+      if (!holdRef.current) return;
+      holdRef.current = false;
+      stopListeningRef.current(true);
+    }
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onWindowBlur);
       stopScreen();
     };
   }, []);
@@ -264,7 +272,7 @@ export default function JarvisApp() {
     setScene("pdf");
   }
 
-  function startListening() {
+  function startListening(keepTranscript) {
     const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Speech) {
       setError("This browser cannot hear speech. Type the question instead.");
@@ -275,14 +283,17 @@ export default function JarvisApp() {
     recognition.lang = "en-US";
     recognition.interimResults = true;
     recognition.continuous = true;
-    listenBuffer.current = "";
+    if (!keepTranscript) {
+      listenBuffer.current = "";
+      committedSpeechRef.current = "";
+      speechFailedRef.current = false;
+    }
     submitSpeechRef.current = false;
-    speechFailedRef.current = false;
     recognition.onresult = (event) => {
       if (recognitionRef.current !== recognition) return;
       let said = "";
       for (let i = 0; i < event.results.length; i += 1) said += event.results[i][0].transcript;
-      listenBuffer.current = said.trim();
+      listenBuffer.current = [committedSpeechRef.current, said.trim()].filter(Boolean).join(" ");
       setQuestion(listenBuffer.current);
     };
     recognition.onerror = (event) => {
@@ -298,14 +309,16 @@ export default function JarvisApp() {
     recognition.onend = () => {
       if (recognitionRef.current !== recognition) return;
       recognitionRef.current = null;
-      setListening(false);
       const shouldSubmit = submitSpeechRef.current;
       submitSpeechRef.current = false;
+      if (!shouldSubmit && holdRef.current && !speechFailedRef.current) {
+        committedSpeechRef.current = listenBuffer.current;
+        startListeningRef.current(true);
+        return;
+      }
+      setListening(false);
       if (!shouldSubmit) return;
-      const said = listenBuffer.current.trim();
-      listenBuffer.current = "";
-      if (said) askRef.current(said);
-      else if (!speechFailedRef.current) setError("I did not catch a question. Hold Speak and try again, or type it.");
+      finishSpeech();
     };
     recognitionRef.current = recognition;
     setListening(true);
@@ -313,15 +326,28 @@ export default function JarvisApp() {
     recognition.start();
   }
 
+  function finishSpeech() {
+    const said = listenBuffer.current.trim();
+    listenBuffer.current = "";
+    committedSpeechRef.current = "";
+    setListening(false);
+    if (said) askRef.current(said);
+    else if (!speechFailedRef.current) setError("I did not catch a question. Hold Speak and try again, or type it.");
+  }
+
   function stopListening(submit) {
     holdRef.current = false;
     const recognition = recognitionRef.current;
-    if (!recognition) return;
+    if (!recognition) {
+      if (submit) finishSpeech();
+      else setListening(false);
+      return;
+    }
     submitSpeechRef.current = Boolean(submit);
     recognition.stop();
   }
 
-  startListeningRef.current = startListening;
+  startListeningRef.current = (keepTranscript) => startListening(keepTranscript === true);
   stopListeningRef.current = stopListening;
   askRef.current = ask;
 
