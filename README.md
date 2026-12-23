@@ -1,26 +1,18 @@
- 
+# Jarvis
 
+A desktop-style voice assistant. Hold **Alt+Control**, or type, and ask about the page in front of you. Jarvis can read the built-in chess board, a worksheet, a shared screen, or a PDF, and it can draft an email for you to review before anything is sent.
 
-> Open this page at [https://a96841132-netizen.github.io/character-/](https://a96841132-netizen.github.io/character-/)
+## Run locally
 
-## Use as Extension
+```bash
+npm install
+npm run dev
+```
 
-This repository can be added as an **extension** in MakeCode.
+Open [http://localhost:3000](http://localhost:3000).
 
-* open [https://arcade.makecode.com/](https://arcade.makecode.com/)
-* click on **New Project**
-* click on **Extensions** under the gearwheel menu
-* search for **https://github.com/a96841132-netizen/character-** and import
+Live answers use `XAI_API_KEY`. When that variable is unset, Jarvis stays in sample mode: the chess board, worksheet, and email draft still work, and questions about other screens say that the live model is not connected.
 
-## Edit this project
+## MakeCode project
 
-To edit this repository in MakeCode.
-
-* open [https://arcade.makecode.com/](https://arcade.makecode.com/)
-* click on **Import** then click on **Import URL**
-* paste **https://github.com/a96841132-netizen/character-** and click import
-
-#### Metadata (used for search, rendering)
-
-* for PXT/arcade
-<script src="https://makecode.com/gh-pages-embed.js"></script><script>makeCodeRender("{{ site.makecode.home_url }}", "{{ site.github.owner_name }}/{{ site.github.repository_name }}");</script>
+The original MakeCode Arcade character project is in [`makecode/`](makecode/).
