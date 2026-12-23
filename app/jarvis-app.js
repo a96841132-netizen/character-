@@ -50,6 +50,7 @@ export default function JarvisApp() {
   const listenBuffer = useRef("");
   const fileRef = useRef(null);
   const holdRef = useRef(false);
+  const micSessionRef = useRef(false);
   const askingRef = useRef(false);
   const submitSpeechRef = useRef(false);
   const startListeningRef = useRef(() => {});
@@ -313,6 +314,7 @@ export default function JarvisApp() {
       committedSpeechRef.current = "";
       speechFailedRef.current = false;
       speechStartedRef.current = false;
+      micSessionRef.current = true;
     }
     submitSpeechRef.current = false;
     recognition.onstart = () => {
@@ -341,13 +343,14 @@ export default function JarvisApp() {
       recognitionRef.current = null;
       const shouldSubmit = submitSpeechRef.current;
       submitSpeechRef.current = false;
-      if (!shouldSubmit && holdRef.current && !speechFailedRef.current) {
+      if (!shouldSubmit && micSessionRef.current && !speechFailedRef.current) {
         committedSpeechRef.current = listenBuffer.current;
         startListeningRef.current(true);
         return;
       }
+      micSessionRef.current = false;
       setListening(false);
-      if (shouldSubmit || (!holdRef.current && listenBuffer.current.trim())) finishSpeech();
+      if (shouldSubmit) finishSpeech();
     };
     recognitionRef.current = recognition;
     setListening(true);
@@ -356,6 +359,7 @@ export default function JarvisApp() {
       recognition.start();
     } catch {
       if (recognitionRef.current === recognition) recognitionRef.current = null;
+      micSessionRef.current = false;
       setListening(false);
       if (!listenBuffer.current.trim()) {
         speechFailedRef.current = true;
@@ -375,6 +379,7 @@ export default function JarvisApp() {
 
   function stopListening(submit) {
     holdRef.current = false;
+    micSessionRef.current = false;
     const recognition = recognitionRef.current;
     if (!recognition) {
       if (submit) finishSpeech();
