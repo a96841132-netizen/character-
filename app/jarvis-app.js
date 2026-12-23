@@ -59,6 +59,8 @@ export default function JarvisApp() {
   const speechFailedRef = useRef(false);
   const speechStartedRef = useRef(false);
   const committedSpeechRef = useRef("");
+  const questionRef = useRef("");
+  const speechClosedRef = useRef(false);
 
   const board = useMemo(() => new Chess(CHESS_FEN).board(), []);
 
@@ -127,14 +129,39 @@ export default function JarvisApp() {
     };
   }, []);
 
+  function rememberQuestion(value) {
+    questionRef.current = value;
+    setQuestion(value);
+  }
+
+  function closeSpeechSession() {
+    speechClosedRef.current = true;
+    holdRef.current = false;
+    micSessionRef.current = false;
+    submitSpeechRef.current = false;
+    listenBuffer.current = "";
+    committedSpeechRef.current = "";
+    const recognition = recognitionRef.current;
+    recognitionRef.current = null;
+    if (recognition) {
+      try {
+        recognition.stop();
+      } catch {
+        recognitionRef.current = null;
+      }
+    }
+    setListening(false);
+  }
+
   async function ask(text) {
     const nextQuestion = text.trim();
     if (!nextQuestion || askingRef.current) return;
+    closeSpeechSession();
     askingRef.current = true;
     setBusy(true);
     setError("");
     setPrompt(nextQuestion);
-    setQuestion("");
+    rememberQuestion("");
     setExpanded(false);
     setEmail(null);
     try {
@@ -314,6 +341,7 @@ export default function JarvisApp() {
       committedSpeechRef.current = "";
       speechFailedRef.current = false;
       speechStartedRef.current = false;
+      speechClosedRef.current = false;
       micSessionRef.current = true;
     }
     submitSpeechRef.current = false;
@@ -326,7 +354,7 @@ export default function JarvisApp() {
       let said = "";
       for (let i = 0; i < event.results.length; i += 1) said += event.results[i][0].transcript;
       listenBuffer.current = [committedSpeechRef.current, said.trim()].filter(Boolean).join(" ");
-      setQuestion(listenBuffer.current);
+      rememberQuestion(listenBuffer.current);
     };
     recognition.onerror = (event) => {
       if (recognitionRef.current !== recognition) return;
@@ -351,7 +379,7 @@ export default function JarvisApp() {
       micSessionRef.current = false;
       setListening(false);
       if (shouldSubmit) finishSpeech();
-      else if (!holdRef.current && speechFailedRef.current && listenBuffer.current.trim()) {
+      else if (!holdRef.current && speechFailedRef.current && unsentSpeechWaiting()) {
         setError("Listening stopped. The words heard so far are in the question box. Click Ask to send them.");
       }
     };
@@ -367,13 +395,19 @@ export default function JarvisApp() {
       if (!listenBuffer.current.trim()) {
         speechFailedRef.current = true;
         setError("Jarvis could not start listening. Type the question, or try Speak again.");
-      } else if (!holdRef.current) {
+      } else if (!holdRef.current && unsentSpeechWaiting()) {
         setError("Listening stopped. The words heard so far are in the question box. Click Ask to send them.");
       }
     }
   }
 
+  function unsentSpeechWaiting() {
+    const said = listenBuffer.current.trim();
+    return Boolean(said && questionRef.current.trim() === said);
+  }
+
   function finishSpeech() {
+    if (speechClosedRef.current) return;
     const said = listenBuffer.current.trim();
     listenBuffer.current = "";
     committedSpeechRef.current = "";
@@ -486,7 +520,7 @@ export default function JarvisApp() {
             <input
               type="text"
               value={question}
-              onChange={(event) => setQuestion(event.target.value)}
+              onChange={(event) => rememberQuestion(event.target.value)}
               placeholder={listening ? "Listening…" : "Ask about this page"}
               aria-label="Ask Jarvis"
             />
