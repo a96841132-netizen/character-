@@ -2,8 +2,8 @@ const { app, BrowserWindow, desktopCapturer, globalShortcut, ipcMain, screen, se
 
 const PAGE = process.env.JARVIS_URL || "http://127.0.0.1:3000";
 const SHORTCUT = "Alt+Control+J";
-const CLOSED = { width: 220, height: 36 };
-const OPEN = { width: 460, height: 420 };
+const CLOSED = { width: 520, height: 62 };
+const OPEN = { width: 620, height: 600 };
 
 let windowRef = null;
 

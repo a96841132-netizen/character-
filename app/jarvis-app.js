@@ -497,11 +497,15 @@ export default function JarvisApp() {
 
   if (desktop) {
     const open = notchOpen || listening || busy || Boolean(answer) || Boolean(error) || Boolean(email);
+    const mood = listening ? " listening" : busy ? " busy" : error ? " alert" : "";
     return (
-      <div className={open ? "notch open" : "notch"}>
+      <div className={`notch${open ? " open" : ""}${mood}`}>
         <button className="notch-pill" type="button" onClick={() => setNotchOpen((value) => !value)}>
-          <span>✦ Jarvis</span>
-          <span>{listening ? "Listening" : busy ? "Thinking" : error ? "Needs attention" : "Ready"}</span>
+          <span className="notch-ticks" aria-hidden="true" />
+          <span className="notch-brand"><i /> JARVIS</span>
+          <span className="notch-core" aria-hidden="true"><b /></span>
+          <span className="notch-state">{listening ? "LISTENING" : busy ? "THINKING" : error ? "CHECK" : "READY"}</span>
+          <span className="notch-ticks right" aria-hidden="true" />
         </button>
         {open ? (
           <div className="notch-body">
