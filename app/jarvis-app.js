@@ -56,6 +56,7 @@ export default function JarvisApp() {
   const stopListeningRef = useRef(() => {});
   const askRef = useRef(async () => {});
   const speechFailedRef = useRef(false);
+  const speechStartedRef = useRef(false);
   const committedSpeechRef = useRef("");
 
   const board = useMemo(() => new Chess(CHESS_FEN).board(), []);
@@ -96,14 +97,30 @@ export default function JarvisApp() {
     function onVisibility() {
       if (document.visibilityState === "hidden") releaseHold();
     }
+    function onWindowBlur() {
+      if (!holdRef.current) return;
+      const permissions = navigator.permissions;
+      if (!permissions?.query) {
+        if (speechStartedRef.current) releaseHold();
+        return;
+      }
+      permissions.query({ name: "microphone" }).then((status) => {
+        if (!holdRef.current) return;
+        if (status.state === "granted" || (status.state !== "prompt" && speechStartedRef.current)) releaseHold();
+      }).catch(() => {
+        if (holdRef.current && speechStartedRef.current) releaseHold();
+      });
+    }
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("blur", onWindowBlur);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("blur", onWindowBlur);
       document.removeEventListener("visibilitychange", onVisibility);
       stopScreen();
     };
@@ -295,8 +312,13 @@ export default function JarvisApp() {
       listenBuffer.current = "";
       committedSpeechRef.current = "";
       speechFailedRef.current = false;
+      speechStartedRef.current = false;
     }
     submitSpeechRef.current = false;
+    recognition.onstart = () => {
+      if (recognitionRef.current !== recognition) return;
+      speechStartedRef.current = true;
+    };
     recognition.onresult = (event) => {
       if (recognitionRef.current !== recognition) return;
       let said = "";
@@ -311,7 +333,7 @@ export default function JarvisApp() {
         setError("Microphone access is blocked. Allow the microphone, or type the question.");
       } else if (event.error !== "aborted" && event.error !== "no-speech") {
         speechFailedRef.current = true;
-        setError("Jarvis could not hear that. Type the question, or try Speak again.");
+        if (!listenBuffer.current.trim()) setError("Jarvis could not hear that. Type the question, or try Speak again.");
       }
     };
     recognition.onend = () => {
@@ -325,8 +347,7 @@ export default function JarvisApp() {
         return;
       }
       setListening(false);
-      if (!shouldSubmit) return;
-      finishSpeech();
+      if (shouldSubmit || (!holdRef.current && listenBuffer.current.trim())) finishSpeech();
     };
     recognitionRef.current = recognition;
     setListening(true);
@@ -348,9 +369,8 @@ export default function JarvisApp() {
     listenBuffer.current = "";
     committedSpeechRef.current = "";
     setListening(false);
-    if (speechFailedRef.current) return;
     if (said) askRef.current(said);
-    else setError("I did not catch a question. Hold Speak and try again, or type it.");
+    else if (!speechFailedRef.current) setError("I did not catch a question. Hold Speak and try again, or type it.");
   }
 
   function stopListening(submit) {
