@@ -43,6 +43,8 @@ export default function JarvisApp() {
   const [pdfPages, setPdfPages] = useState([]);
   const [pdfText, setPdfText] = useState("");
   const [speakOn, setSpeakOn] = useState(true);
+  const [desktop, setDesktop] = useState(false);
+  const [notchOpen, setNotchOpen] = useState(false);
 
   const videoRef = useRef(null);
   const streamRef = useRef(null);
@@ -70,6 +72,25 @@ export default function JarvisApp() {
       .then((data) => setLive(Boolean(data.live)))
       .catch(() => setLive(false));
   }, []);
+
+  useEffect(() => {
+    const bridge = window.jarvisDesktop;
+    if (!bridge && !window.location.search.includes("notch=1")) return undefined;
+    setDesktop(true);
+    if (!bridge) return undefined;
+    setScene("screen");
+    return bridge.onListen(() => {
+      setScene("screen");
+      setNotchOpen(true);
+      startListeningRef.current();
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!desktop || !window.jarvisDesktop?.setOpen) return;
+    const open = notchOpen || listening || busy || Boolean(answer) || Boolean(error) || Boolean(email);
+    window.jarvisDesktop.setOpen(open);
+  }, [desktop, notchOpen, listening, busy, answer, error, email]);
 
   useEffect(() => {
     function releaseHold() {
@@ -206,9 +227,10 @@ export default function JarvisApp() {
       return { contextText: "A browser new-tab page is open. No message has been sent.", images: [] };
     }
     if (scene === "screen") {
-      const frame = grabScreen();
-      if (!frame) throw new Error("Share a screen first, then ask.");
-      return { contextText: "The user shared this screen.", images: [frame] };
+      const frame = window.jarvisDesktop ? await window.jarvisDesktop.captureScreen() : grabScreen();
+      if (!frame) throw new Error(window.jarvisDesktop ? "Jarvis could not capture the screen." : "Share a screen first, then ask.");
+      if (window.jarvisDesktop) setScreenUrl(frame);
+      return { contextText: "The user is looking at this screen.", images: [frame] };
     }
     if (scene === "pdf") {
       if (!pdfPages.length) throw new Error("Open a PDF first, then ask.");
@@ -277,6 +299,13 @@ export default function JarvisApp() {
   }
 
   async function shareScreen() {
+    if (window.jarvisDesktop) {
+      const frame = await window.jarvisDesktop.captureScreen();
+      if (!frame) throw new Error("Jarvis could not capture the screen.");
+      setScene("screen");
+      setScreenUrl(frame);
+      return;
+    }
     stopScreen();
     const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
     streamRef.current = stream;
@@ -466,6 +495,55 @@ export default function JarvisApp() {
     window.location.href = href;
   }
 
+  if (desktop) {
+    const open = notchOpen || listening || busy || Boolean(answer) || Boolean(error) || Boolean(email);
+    return (
+      <div className={open ? "notch open" : "notch"}>
+        <button className="notch-pill" type="button" onClick={() => setNotchOpen((value) => !value)}>
+          <span>✦ Jarvis</span>
+          <span>{listening ? "Listening" : busy ? "Thinking" : error ? "Needs attention" : "Ready"}</span>
+        </button>
+        {open ? (
+          <div className="notch-body">
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                ask(question);
+              }}
+            >
+              <input
+                type="text"
+                value={question}
+                onChange={(event) => rememberQuestion(event.target.value)}
+                placeholder={listening ? "Listening…" : "Ask about this screen"}
+                aria-label="Ask Jarvis"
+              />
+              <button
+                type="button"
+                className={listening ? "mic hot" : "mic"}
+                onClick={() => (listening ? stopListening(true) : startListening())}
+              >
+                {listening ? "Stop" : "Speak"}
+              </button>
+              <button className="primary" type="submit" disabled={busy}>Ask</button>
+            </form>
+            {answer ? <div className="answer">{answer}</div> : null}
+            {email ? (
+              <div className="mail">
+                <label>To<input value={email.to} onChange={(event) => setEmail({ ...email, to: event.target.value })} /></label>
+                <label>Subject<input value={email.subject} onChange={(event) => setEmail({ ...email, subject: event.target.value })} /></label>
+                <label>Message<textarea value={email.body} onChange={(event) => setEmail({ ...email, body: event.target.value })} /></label>
+                <button className="primary" type="button" onClick={openMail}>Review in mail</button>
+              </div>
+            ) : null}
+            {error ? <div className="hintbar error">{error}</div> : null}
+            <div className="hintbar">Alt+Control+J asks about the screen in front of you. Emails stay drafts until you send them.</div>
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div className="app">
       <aside className="rail">
@@ -482,15 +560,15 @@ export default function JarvisApp() {
             className={scene === item.id ? "active" : ""}
             onClick={() => {
               if (item.id === "pdf") fileRef.current?.click();
-              else if (item.id === "screen") shareScreen().catch(() => setError("Screen share was cancelled."));
+              else if (item.id === "screen") shareScreen().catch(() => setError(window.jarvisDesktop ? "Jarvis could not capture the screen." : "Screen share was cancelled."));
               else setScene(item.id);
             }}
           >
-            {item.label}
+            {item.id === "screen" && desktop ? "Current screen" : item.label}
           </button>
         ))}
         <button onClick={() => setSpeakOn((value) => !value)}>{speakOn ? "Voice replies on" : "Voice replies off"}</button>
-        <p className="hint">Hold Alt and Control to speak. Release to ask.</p>
+        <p className="hint">{desktop ? "Press Alt+Control+J from any window to ask about the screen." : "Hold Alt and Control to speak. Release to ask."}</p>
         <input
           ref={fileRef}
           className="file"
@@ -551,26 +629,26 @@ export default function JarvisApp() {
             </div>
           ) : null}
           {error ? <div className="hintbar error">{error}</div> : null}
-          <div className="hintbar">Type, or hold Alt and Control to speak. Emails stay drafts until you send them.</div>
+          <div className="hintbar">{desktop ? "Press Alt+Control+J from any window, or type. Emails stay drafts until you send them." : "Type, or hold Alt and Control to speak. Emails stay drafts until you send them."}</div>
         </div>
         </div>
 
         {live === false ? (
-          <p className="banner">Sample mode is on in this preview. The chess board, worksheet, and email draft work here. Live reading of a shared screen or a new PDF starts after the app is published with the xAI key.</p>
+          <p className="banner">{desktop ? "Sample mode is on. The chess board, worksheet, and email draft work here. Reading the screen in front of you needs the xAI key." : "Sample mode is on in this preview. The chess board, worksheet, and email draft work here. Live reading of a shared screen or a new PDF starts after the app is published with the xAI key."}</p>
         ) : null}
 
         <section className="stage">
           <div className="scene-bar">
-            <h1>{SCENES.find((item) => item.id === scene)?.label}</h1>
+            <h1>{scene === "screen" && desktop ? "Current screen" : SCENES.find((item) => item.id === scene)?.label}</h1>
             <span className="meta">{scene === "chess" ? "White to move" : "Ask Jarvis about this page"}</span>
           </div>
           <div className="scene-body">
             {scene === "chess" ? <ChessBoard board={board} /> : null}
             {scene === "worksheet" ? <Worksheet /> : null}
             {scene === "mail" ? <NewTab /> : null}
-            <video ref={videoRef} className="capture" hidden={scene !== "screen"} muted playsInline />
-            {scene === "screen" && !screenUrl ? <p className="empty">Share a window or tab, then ask what is on it.</p> : null}
-            {scene === "screen" && screenUrl ? <p className="meta">Screen is shared. Ask what is on it.</p> : null}
+            <video ref={videoRef} className="capture" hidden={desktop || scene !== "screen"} muted playsInline />
+            {scene === "screen" && !screenUrl ? <p className="empty">{desktop ? "Ask about the screen in front of you. Alt+Control+J works after you switch tabs." : "Share a window or tab, then ask what is on it."}</p> : null}
+            {scene === "screen" && screenUrl ? <img className="pdf-page" src={screenUrl} alt="Current screen" /> : null}
             {scene === "pdf" ? (
               pdfPages.length ? pdfPages.map((page) => <img key={page.slice(0, 48)} className="pdf-page" src={page} alt="PDF page" />) : <p className="empty">Open a PDF to let Jarvis read it.</p>
             ) : null}

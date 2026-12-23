@@ -25,6 +25,60 @@ html, body {
   color: var(--text);
 }
 
+html[data-notch="1"], html[data-notch="1"] body,
+html:has(.notch), html:has(.notch) body {
+  min-height: 0;
+  background: transparent;
+}
+
+html[data-notch="1"] .app { display: none; }
+
+.notch {
+  width: 100%;
+  color: var(--text);
+}
+
+.notch-pill {
+  width: 100%;
+  height: 36px;
+  border: 0;
+  border-radius: 0 0 16px 16px;
+  background: #111318;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px;
+  cursor: pointer;
+}
+
+.notch-pill span:last-child { color: var(--muted); font-size: 12px; }
+
+.notch.open .notch-pill { border-radius: 0; }
+
+.notch-body {
+  background: #111318;
+  border-radius: 0 0 18px 18px;
+  padding-bottom: 4px;
+  max-height: 384px;
+  overflow: auto;
+}
+
+.notch-body form {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+.notch-body input[type="text"] {
+  border: 1px solid var(--line);
+  background: #0c0d10;
+  color: var(--text);
+  border-radius: 12px;
+  padding: 8px 10px;
+}
+
 button, input, textarea { font: inherit; }
 
 .app {
