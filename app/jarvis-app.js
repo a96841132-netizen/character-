@@ -351,6 +351,9 @@ export default function JarvisApp() {
       micSessionRef.current = false;
       setListening(false);
       if (shouldSubmit) finishSpeech();
+      else if (!holdRef.current && speechFailedRef.current && listenBuffer.current.trim()) {
+        setError("Listening stopped. The words heard so far are in the question box. Click Ask to send them.");
+      }
     };
     recognitionRef.current = recognition;
     setListening(true);
@@ -364,6 +367,8 @@ export default function JarvisApp() {
       if (!listenBuffer.current.trim()) {
         speechFailedRef.current = true;
         setError("Jarvis could not start listening. Type the question, or try Speak again.");
+      } else if (!holdRef.current) {
+        setError("Listening stopped. The words heard so far are in the question box. Click Ask to send them.");
       }
     }
   }
