@@ -50,6 +50,12 @@ export default function JarvisApp() {
   const listenBuffer = useRef("");
   const fileRef = useRef(null);
   const holdRef = useRef(false);
+  const askingRef = useRef(false);
+  const submitSpeechRef = useRef(false);
+  const startListeningRef = useRef(() => {});
+  const stopListeningRef = useRef(() => {});
+  const askRef = useRef(async () => {});
+  const speechFailedRef = useRef(false);
 
   const board = useMemo(() => new Chess(CHESS_FEN).board(), []);
 
@@ -63,17 +69,19 @@ export default function JarvisApp() {
   useEffect(() => {
     function onKeyDown(event) {
       if (event.repeat) return;
-      if (event.altKey && event.ctrlKey) {
+      if (event.getModifierState?.("AltGraph")) return;
+      const shortcutKey = event.key === "Alt" || event.key === "Control";
+      if (shortcutKey && event.altKey && event.ctrlKey) {
         event.preventDefault();
         holdRef.current = true;
-        startListening();
+        startListeningRef.current();
       }
     }
     function onKeyUp(event) {
       if (!holdRef.current) return;
-      if (event.key === "Alt" || event.key === "Control" || !(event.altKey && event.ctrlKey)) {
+      if (event.key === "Alt" || event.key === "Control") {
         holdRef.current = false;
-        stopListening(true);
+        stopListeningRef.current(true);
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -87,7 +95,8 @@ export default function JarvisApp() {
 
   async function ask(text) {
     const nextQuestion = text.trim();
-    if (!nextQuestion || busy) return;
+    if (!nextQuestion || askingRef.current) return;
+    askingRef.current = true;
     setBusy(true);
     setError("");
     setPrompt(nextQuestion);
@@ -120,6 +129,7 @@ export default function JarvisApp() {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Jarvis could not answer.");
     } finally {
+      askingRef.current = false;
       setBusy(false);
     }
   }
@@ -166,7 +176,7 @@ export default function JarvisApp() {
         ctx.fillText(glyph, fileIndex * size + size / 2, rankIndex * size + size / 2 + 2);
       });
     });
-    return canvas.toDataURL("image/jpeg", 0.86);
+    return canvasToJpeg(canvas);
   }
 
   function drawWorksheet() {
@@ -188,7 +198,7 @@ export default function JarvisApp() {
       }
       y += 16;
     }
-    return canvas.toDataURL("image/jpeg", 0.86);
+    return canvasToJpeg(canvas);
   }
 
   function grabScreen() {
@@ -200,7 +210,7 @@ export default function JarvisApp() {
     canvas.height = Math.round(video.videoHeight * scale);
     const ctx = canvas.getContext("2d");
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const url = canvas.toDataURL("image/jpeg", 0.8);
+    const url = canvasToJpeg(canvas);
     setScreenUrl(url);
     return url;
   }
@@ -238,12 +248,14 @@ export default function JarvisApp() {
     const count = Math.min(pdf.numPages, 3);
     for (let number = 1; number <= count; number += 1) {
       const page = await pdf.getPage(number);
-      const viewport = page.getViewport({ scale: 1.3 });
+      const base = page.getViewport({ scale: 1 });
+      const scale = Math.min(1.3, 1400 / Math.max(base.width, base.height));
+      const viewport = page.getViewport({ scale });
       const canvas = document.createElement("canvas");
       canvas.width = viewport.width;
       canvas.height = viewport.height;
       await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
-      pages.push(canvas.toDataURL("image/jpeg", 0.8));
+      pages.push(canvasToJpeg(canvas));
       const content = await page.getTextContent();
       texts.push(content.items.map((item) => item.str).join(" "));
     }
@@ -264,24 +276,36 @@ export default function JarvisApp() {
     recognition.interimResults = true;
     recognition.continuous = true;
     listenBuffer.current = "";
+    submitSpeechRef.current = false;
+    speechFailedRef.current = false;
     recognition.onresult = (event) => {
+      if (recognitionRef.current !== recognition) return;
       let said = "";
       for (let i = 0; i < event.results.length; i += 1) said += event.results[i][0].transcript;
       listenBuffer.current = said.trim();
       setQuestion(listenBuffer.current);
     };
     recognition.onerror = (event) => {
-      setListening(false);
-      recognitionRef.current = null;
+      if (recognitionRef.current !== recognition) return;
       if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        speechFailedRef.current = true;
         setError("Microphone access is blocked. Allow the microphone, or type the question.");
       } else if (event.error !== "aborted" && event.error !== "no-speech") {
+        speechFailedRef.current = true;
         setError("Jarvis could not hear that. Type the question, or try Speak again.");
       }
     };
     recognition.onend = () => {
-      setListening(false);
+      if (recognitionRef.current !== recognition) return;
       recognitionRef.current = null;
+      setListening(false);
+      const shouldSubmit = submitSpeechRef.current;
+      submitSpeechRef.current = false;
+      if (!shouldSubmit) return;
+      const said = listenBuffer.current.trim();
+      listenBuffer.current = "";
+      if (said) askRef.current(said);
+      else if (!speechFailedRef.current) setError("I did not catch a question. Hold Speak and try again, or type it.");
     };
     recognitionRef.current = recognition;
     setListening(true);
@@ -290,14 +314,16 @@ export default function JarvisApp() {
   }
 
   function stopListening(submit) {
+    holdRef.current = false;
     const recognition = recognitionRef.current;
-    if (recognition) recognition.stop();
-    recognitionRef.current = null;
-    setListening(false);
-    const said = listenBuffer.current.trim();
-    if (submit && said) ask(said);
-    else if (submit && listening) setError("I did not catch a question. Hold Speak and try again, or type it.");
+    if (!recognition) return;
+    submitSpeechRef.current = Boolean(submit);
+    recognition.stop();
   }
+
+  startListeningRef.current = startListening;
+  stopListeningRef.current = stopListening;
+  askRef.current = ask;
 
   function speak(text) {
     if (!window.speechSynthesis) return;
@@ -315,6 +341,14 @@ export default function JarvisApp() {
       return;
     }
     const href = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(email.subject)}&body=${encodeURIComponent(email.body)}`;
+    if (href.length > 1800) {
+      const draft = [`To: ${to}`, `Subject: ${email.subject}`, "", email.body].join("\n");
+      navigator.clipboard.writeText(draft).then(
+        () => setError("This draft is too long for a mail link, so it was copied. Paste it into your mail app."),
+        () => setError("This draft is too long for a mail link. Copy it from the form and paste it into your mail app."),
+      );
+      return;
+    }
     window.location.href = href;
   }
 
@@ -348,7 +382,11 @@ export default function JarvisApp() {
           className="file"
           type="file"
           accept="application/pdf"
-          onChange={(event) => onPdf(event.target.files?.[0]).catch(() => setError("That PDF could not be opened."))}
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            event.target.value = "";
+            onPdf(file).catch(() => setError("That PDF could not be opened."));
+          }}
         />
       </aside>
 
@@ -491,6 +529,25 @@ function NewTab() {
       </div>
     </div>
   );
+}
+
+function canvasToJpeg(canvas) {
+  let source = canvas;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    let quality = 0.82;
+    let url = source.toDataURL("image/jpeg", quality);
+    while (url.length > 1_200_000 && quality > 0.4) {
+      quality -= 0.12;
+      url = source.toDataURL("image/jpeg", quality);
+    }
+    if (url.length <= 1_200_000) return url;
+    const next = document.createElement("canvas");
+    next.width = Math.max(16, Math.round(source.width * 0.7));
+    next.height = Math.max(16, Math.round(source.height * 0.7));
+    next.getContext("2d").drawImage(source, 0, 0, next.width, next.height);
+    source = next;
+  }
+  return source.toDataURL("image/jpeg", 0.4);
 }
 
 function wrapText(ctx, text, x, y, maxWidth, lineHeight) {
