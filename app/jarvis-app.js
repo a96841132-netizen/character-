@@ -68,7 +68,13 @@ export default function JarvisApp() {
   }, []);
 
   useEffect(() => {
+    function releaseHold() {
+      if (!holdRef.current) return;
+      holdRef.current = false;
+      stopListeningRef.current(true);
+    }
     function onKeyDown(event) {
+      if (holdRef.current && !(event.altKey && event.ctrlKey)) releaseHold();
       if (event.repeat) return;
       if (event.key === "AltGraph") return;
       const shortcutKey = event.key === "Alt" || event.key === "Control";
@@ -80,23 +86,25 @@ export default function JarvisApp() {
     }
     function onKeyUp(event) {
       if (!holdRef.current) return;
-      if (event.key === "Alt" || event.key === "Control" || event.key === "AltGraph") {
-        holdRef.current = false;
-        stopListeningRef.current(true);
+      if (event.key === "Alt" || event.key === "Control" || event.key === "AltGraph" || !(event.altKey && event.ctrlKey)) {
+        releaseHold();
       }
     }
-    function onWindowBlur() {
-      if (!holdRef.current) return;
-      holdRef.current = false;
-      stopListeningRef.current(true);
+    function onPointerDown(event) {
+      if (holdRef.current && !(event.altKey && event.ctrlKey)) releaseHold();
+    }
+    function onVisibility() {
+      if (document.visibilityState === "hidden") releaseHold();
     }
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("visibilitychange", onVisibility);
       stopScreen();
     };
   }, []);
@@ -322,8 +330,17 @@ export default function JarvisApp() {
     };
     recognitionRef.current = recognition;
     setListening(true);
-    setError("");
-    recognition.start();
+    if (!keepTranscript) setError("");
+    try {
+      recognition.start();
+    } catch {
+      if (recognitionRef.current === recognition) recognitionRef.current = null;
+      setListening(false);
+      if (!listenBuffer.current.trim()) {
+        speechFailedRef.current = true;
+        setError("Jarvis could not start listening. Type the question, or try Speak again.");
+      }
+    }
   }
 
   function finishSpeech() {
@@ -331,8 +348,9 @@ export default function JarvisApp() {
     listenBuffer.current = "";
     committedSpeechRef.current = "";
     setListening(false);
+    if (speechFailedRef.current) return;
     if (said) askRef.current(said);
-    else if (!speechFailedRef.current) setError("I did not catch a question. Hold Speak and try again, or type it.");
+    else setError("I did not catch a question. Hold Speak and try again, or type it.");
   }
 
   function stopListening(submit) {
@@ -344,7 +362,13 @@ export default function JarvisApp() {
       return;
     }
     submitSpeechRef.current = Boolean(submit);
-    recognition.stop();
+    try {
+      recognition.stop();
+    } catch {
+      if (recognitionRef.current === recognition) recognitionRef.current = null;
+      if (submit) finishSpeech();
+      else setListening(false);
+    }
   }
 
   startListeningRef.current = (keepTranscript) => startListening(keepTranscript === true);
