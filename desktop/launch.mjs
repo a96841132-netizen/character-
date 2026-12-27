@@ -117,7 +117,7 @@ function holdLock() {
 
 async function waitForLockOrJarvis() {
   const started = Date.now();
-  while (Date.now() - started < 30000) {
+  while (Date.now() - started < 60000) {
     const lock = await holdLock();
     if (lock) return { lock, port: await findJarvis() };
     if (!jarvisElectronRunning()) {
@@ -264,6 +264,23 @@ function stopServer() {
   if (record && (record.pid === server?.pid || record.pid === recorded || !processAlive(record.pid))) clearPrivate(SERVER_PID_PATH);
 }
 
+async function stopServerAndWait() {
+  const record = readServerRecord();
+  const stopping = [];
+  if (server?.pid) stopping.push(server.pid);
+  const recorded = desktopServerPid();
+  if (recorded) stopping.push(recorded);
+  const serverPort = record?.port || port;
+  stopServer();
+  const started = Date.now();
+  while (Date.now() - started < 8000) {
+    const alive = stopping.some((pid) => processAlive(pid));
+    const busy = serverPort ? !(await canListen(serverPort)) : false;
+    if (!alive && !busy) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
 let lock = await holdLock();
 let port = await findJarvis();
 let server = null;
@@ -314,7 +331,7 @@ if (!(await jarvisReady(url))) {
     try {
       await waitForServer(url);
     } catch (error) {
-      stopServer();
+      await stopServerAndWait();
       lock.close();
       console.error(error instanceof Error ? error.message : error);
       process.exit(1);
@@ -345,10 +362,10 @@ async function finish(code) {
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
   }
-  if (server) stopServer();
+  if (server) await stopServerAndWait();
   else if (code !== 2 && !jarvisElectronRunning()) {
     const claimed = await claimIdleLock();
-    if ((lock || claimed) && !jarvisElectronRunning()) stopServer();
+    if ((lock || claimed) && !jarvisElectronRunning()) await stopServerAndWait();
     if (claimed) claimed.close();
   }
   if (lock) lock.close();
