@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 
 const mode = process.argv[2] === "start" ? "start" : "dev";
@@ -14,19 +15,29 @@ if (hostname !== "127.0.0.1") {
 }
 
 const secret = randomBytes(32).toString("hex");
-const internalPort = await freePort();
 const nextBin = fileURLToPath(new URL("../node_modules/next/dist/bin/next", import.meta.url));
-const child = spawn(process.execPath, [nextBin, mode, "--hostname", "127.0.0.1", "--port", String(internalPort)], {
-  stdio: "inherit",
-  env: { ...process.env, JARVIS_GATE_SECRET: secret },
-});
 
 const gate = http.createServer((req, res) => {
   void proxy(req, res);
 });
 
-gate.listen(port, "127.0.0.1", () => {
-  console.log(`Jarvis is listening on http://127.0.0.1:${port}`);
+try {
+  await listen(gate, port);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : "Jarvis could not listen on that port.");
+  process.exit(1);
+}
+console.log(`Jarvis is listening on http://127.0.0.1:${port}`);
+
+let internalPort = 0;
+let child = null;
+let trustedInternalPid = 0;
+let nextStarts = 0;
+startNext(await freePort());
+
+gate.on("error", (error) => {
+  console.error(error instanceof Error ? error.message : "Jarvis lost its local port.");
+  shutdown(1);
 });
 
 function readPort(args) {
@@ -44,6 +55,16 @@ function readHostname(args) {
   return index >= 0 ? args[index + 1] : "127.0.0.1";
 }
 
+function listen(server, listenPort) {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(listenPort, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+}
+
 function freePort() {
   return new Promise((resolve, reject) => {
     const probe = net.createServer();
@@ -55,6 +76,27 @@ function freePort() {
   });
 }
 
+function startNext(chosenPort) {
+  nextStarts += 1;
+  internalPort = chosenPort;
+  trustedInternalPid = 0;
+  const spawned = spawn(process.execPath, [nextBin, mode, "--hostname", "127.0.0.1", "--port", String(internalPort)], {
+    stdio: "inherit",
+    env: { ...process.env, JARVIS_GATE_SECRET: secret },
+  });
+  child = spawned;
+  spawned.on("exit", (code) => {
+    if (child !== spawned) return;
+    if (!trustedInternalPid && code && nextStarts < 5) {
+      void freePort().then((nextPort) => {
+        if (child === spawned) startNext(nextPort);
+      }, () => shutdown(code ?? 1));
+      return;
+    }
+    shutdown(code ?? 0);
+  });
+}
+
 function loopback(address) {
   return address === "127.0.0.1" || address === "::1" || address === "::ffff:127.0.0.1";
 }
@@ -63,9 +105,7 @@ function hexPort(value) {
   return value.toString(16).toUpperCase().padStart(4, "0");
 }
 
-function linuxPeerPid(clientPort, serverPort) {
-  const client = hexPort(clientPort);
-  const server = hexPort(serverPort);
+function linuxSocketPid(match) {
   let inode = "";
   for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
     let text = "";
@@ -76,13 +116,9 @@ function linuxPeerPid(clientPort, serverPort) {
     }
     for (const line of text.split("\n").slice(1)) {
       const parts = line.trim().split(/\s+/);
-      if (parts.length < 10 || parts[3] !== "01") continue;
-      const localPort = (parts[1].split(":")[1] || "").toUpperCase();
-      const remotePort = (parts[2].split(":")[1] || "").toUpperCase();
-      if (localPort === client && remotePort === server) {
-        inode = parts[9];
-        break;
-      }
+      if (parts.length < 10 || !match(parts)) continue;
+      inode = parts[9];
+      break;
     }
     if (inode) break;
   }
@@ -106,29 +142,126 @@ function linuxPeerPid(clientPort, serverPort) {
   return 0;
 }
 
+function linuxPeerPid(clientPort, serverPort) {
+  const client = hexPort(clientPort);
+  const server = hexPort(serverPort);
+  return linuxSocketPid((parts) => {
+    if (parts[3] !== "01") return false;
+    const localPort = (parts[1].split(":")[1] || "").toUpperCase();
+    const remotePort = (parts[2].split(":")[1] || "").toUpperCase();
+    return localPort === client && remotePort === server;
+  });
+}
+
+function linuxListenerPid(listenPort) {
+  const want = hexPort(listenPort);
+  let best = 99;
+  let inode = "";
+  for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    let text = "";
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n").slice(1)) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 10 || parts[3] !== "0A") continue;
+      const [address, localPort] = (parts[1] || "").split(":");
+      if ((localPort || "").toUpperCase() !== want) continue;
+      const rank = address === "0100007F" || address === "00000000000000000000000001000000" ? 0 : address === "00000000" || address === "00000000000000000000000000000000" ? 1 : 2;
+      if (rank >= best) continue;
+      best = rank;
+      inode = parts[9];
+    }
+  }
+  if (!inode || best > 1) return 0;
+  return linuxSocketPid((parts) => parts[9] === inode && parts[3] === "0A");
+}
+
+function commandOutput(command, args) {
+  try {
+    return execFileSync(command, args, { encoding: "utf8", timeout: 2000 });
+  } catch {
+    return "";
+  }
+}
+
+function endpointPort(endpoint) {
+  const index = endpoint.lastIndexOf(":");
+  return index >= 0 ? endpoint.slice(index + 1) : "";
+}
+
+function clientEndpoint(name, clientPort, serverPort) {
+  const client = [`127.0.0.1:${clientPort}`, `[::1]:${clientPort}`, `[::ffff:127.0.0.1]:${clientPort}`];
+  const server = [`127.0.0.1:${serverPort}`, `[::1]:${serverPort}`, `[::ffff:127.0.0.1]:${serverPort}`];
+  return client.some((left) => server.some((right) => name === `${left}->${right}`));
+}
+
 function peerPid(clientPort, serverPort) {
   if (process.platform === "linux") return linuxPeerPid(clientPort, serverPort);
-  try {
-    if (process.platform === "win32") {
-      const out = execFileSync("powershell", ["-NoProfile", "-Command", `(Get-NetTCPConnection -LocalPort ${clientPort} -RemotePort ${serverPort} -State Established | Select-Object -First 1 -ExpandProperty OwningProcess)`], { encoding: "utf8", timeout: 2000 });
-      return Number(out.trim()) || 0;
+  if (process.platform === "win32") {
+    const out = commandOutput("netstat", ["-ano", "-p", "TCP"]);
+    for (const line of out.split("\n")) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 5 || parts[0] !== "TCP" || parts[3] !== "ESTABLISHED") continue;
+      const local = parts[1] || "";
+      const remote = parts[2] || "";
+      if (endpointPort(local) === String(clientPort) && endpointPort(remote) === String(serverPort)) {
+        const pid = Number(parts[4]);
+        if (pid && pid !== process.pid) return pid;
+      }
     }
-    const out = execFileSync("lsof", ["-nP", `-iTCP@127.0.0.1:${clientPort}`, "-sTCP:ESTABLISHED"], { encoding: "utf8", timeout: 2000 });
-    for (const line of out.split("\n").slice(1)) {
-      if (!line.includes(`:${serverPort}`)) continue;
-      const pid = Number(line.trim().split(/\s+/)[1]);
-      if (pid) return pid;
-    }
-  } catch {
     return 0;
+  }
+  const out = commandOutput("lsof", ["-nP", `-iTCP:${clientPort}`, "-sTCP:ESTABLISHED"]);
+  for (const line of out.split("\n").slice(1)) {
+    const parts = line.trim().split(/\s+/);
+    const name = parts.find((part) => part.includes("->")) || "";
+    if (!clientEndpoint(name, clientPort, serverPort)) continue;
+    const pid = Number(parts[1]);
+    if (pid && pid !== process.pid) return pid;
   }
   return 0;
 }
 
-function peerOwnedByUs(req) {
-  if (!loopback(req.socket.remoteAddress || "")) return false;
-  const pid = peerPid(req.socket.remotePort, req.socket.localPort);
-  if (!pid) return false;
+function listenerPid(listenPort) {
+  if (process.platform === "linux") return linuxListenerPid(listenPort);
+  if (process.platform === "win32") {
+    const out = commandOutput("netstat", ["-ano", "-p", "TCP"]);
+    for (const line of out.split("\n")) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 5 || parts[0] !== "TCP" || parts[3] !== "LISTENING") continue;
+      const local = parts[1] || "";
+      if (endpointPort(local) === String(listenPort) && (local.startsWith("127.0.0.1:") || local.startsWith("[::1]:") || local.startsWith("0.0.0.0:") || local.startsWith("[::]:"))) {
+        return Number(parts[4]) || 0;
+      }
+    }
+    return 0;
+  }
+  const out = commandOutput("lsof", ["-nP", `-iTCP:${listenPort}`, "-sTCP:LISTEN", "-t"]);
+  return Number(out.trim().split("\n")[0]) || 0;
+}
+
+function parentPid(pid) {
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const rest = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      return Number(rest[1]) || 0;
+    } catch {
+      return 0;
+    }
+  }
+  if (process.platform === "win32") {
+    const out = commandOutput("powershell", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").ParentProcessId`]);
+    return Number(out.trim()) || 0;
+  }
+  return Number(commandOutput("ps", ["-p", String(pid), "-o", "ppid="]).trim()) || 0;
+}
+
+function ownedByUs(pid) {
+  if (!pid || pid === process.pid) return false;
   if (process.platform === "linux") {
     const uid = typeof process.getuid === "function" ? process.getuid() : null;
     if (uid === null) return false;
@@ -138,29 +271,71 @@ function peerOwnedByUs(req) {
       return false;
     }
   }
+  if (process.platform === "win32") {
+    const out = commandOutput("tasklist", ["/FI", `PID eq ${pid}`, "/V", "/FO", "CSV", "/NH"]);
+    const row = out.trim().split("\n")[0] || "";
+    const cells = row.match(/"([^"]*)"/g) || [];
+    const owner = (cells[6] || "").replaceAll('"', "").toLowerCase();
+    const me = os.userInfo().username.toLowerCase();
+    return Boolean(owner) && (owner === me || owner.endsWith(`\\${me}`));
+  }
+  const owner = Number(commandOutput("ps", ["-p", String(pid), "-o", "uid="]).trim());
+  return Number.isInteger(owner) && typeof process.getuid === "function" && owner === process.getuid();
+}
+
+function descendantOfChild(pid) {
+  if (!child?.pid || !pid) return false;
+  let current = pid;
+  for (let i = 0; i < 12; i += 1) {
+    if (current === child.pid) return true;
+    const parent = parentPid(current);
+    if (!parent || parent === current) return false;
+    current = parent;
+  }
+  return false;
+}
+
+function processAlive(pid) {
+  if (!pid) return false;
   try {
-    if (process.platform === "win32") {
-      const out = execFileSync("powershell", ["-NoProfile", "-Command", [
-        `$proc = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"`,
-        "if (-not $proc) { exit 1 }",
-        "$owner = Invoke-CimMethod -InputObject $proc -MethodName GetOwner",
-        "if (-not $owner -or -not $owner.User) { exit 1 }",
-        "$sid = (New-Object System.Security.Principal.NTAccount($owner.Domain, $owner.User)).Translate([System.Security.Principal.SecurityIdentifier]).Value",
-        "if ($sid -eq [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) { 'yes' } else { 'no' }",
-      ].join("; ")], { encoding: "utf8", timeout: 2000 });
-      return out.trim() === "yes";
-    }
-    const owner = Number(execFileSync("ps", ["-p", String(pid), "-o", "uid="], { encoding: "utf8", timeout: 2000 }).trim());
-    return Number.isInteger(owner) && owner === process.getuid();
+    process.kill(pid, 0);
+    return true;
   } catch {
     return false;
   }
+}
+
+function internalTrusted() {
+  if (trustedInternalPid && processAlive(trustedInternalPid)) return true;
+  const pid = listenerPid(internalPort);
+  if (!pid || !descendantOfChild(pid) || !ownedByUs(pid)) return false;
+  trustedInternalPid = pid;
+  return true;
+}
+
+function peerOwnedByUs(req) {
+  const socket = req.socket;
+  if (socket.jarvisPeerChecked) return socket.jarvisPeerAllowed;
+  let allowed = false;
+  if (loopback(socket.remoteAddress || "")) {
+    const pid = peerPid(socket.remotePort, socket.localPort);
+    allowed = ownedByUs(pid);
+  }
+  socket.jarvisPeerChecked = true;
+  socket.jarvisPeerAllowed = allowed;
+  return allowed;
 }
 
 async function proxy(req, res) {
   if (!peerOwnedByUs(req)) {
     res.writeHead(403, { "content-type": "text/plain" });
     res.end("Jarvis only answers this user.");
+    return;
+  }
+  if (!internalTrusted()) {
+    res.writeHead(503, { "content-type": "text/plain" });
+    res.end("Jarvis is starting.");
+    req.resume();
     return;
   }
   const headers = gatedHeaders(req);
@@ -195,6 +370,10 @@ gate.on("upgrade", (req, socket, head) => {
     socket.destroy();
     return;
   }
+  if (!internalTrusted()) {
+    socket.destroy();
+    return;
+  }
   const upstream = net.connect(internalPort, "127.0.0.1", () => {
     const headers = gatedHeaders(req);
     const lines = [`${req.method} ${req.url} HTTP/1.1`];
@@ -215,15 +394,15 @@ gate.on("upgrade", (req, socket, head) => {
   socket.on("error", () => upstream.destroy());
 });
 
-function stop() {
-  if (child.exitCode === null) child.kill("SIGTERM");
+function shutdown(code) {
+  if (child && child.exitCode === null) child.kill("SIGTERM");
   gate.close();
+  process.exit(code);
 }
 
-child.on("exit", (code) => {
-  gate.close();
-  process.exit(code ?? 0);
-});
+function stop() {
+  shutdown(0);
+}
 
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
