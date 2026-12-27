@@ -9,7 +9,8 @@ const require = createRequire(import.meta.url);
 const electron = require("electron");
 const FIRST_PORT = 3000;
 const LAST_PORT = 3019;
-const LOCK_PATH = path.join(os.tmpdir(), "jarvis-desktop.lock");
+const LOCK_PORT = 39271;
+const ELECTRON_PID_PATH = path.join(os.tmpdir(), "jarvis-electron.pid");
 
 function origin(port) {
   return `http://127.0.0.1:${port}`;
@@ -67,11 +68,26 @@ async function findJarvis() {
   return null;
 }
 
+async function portKind(port) {
+  if (await jarvisReady(origin(port))) return "jarvis";
+  if (await canListen(port)) return "free";
+  try {
+    const response = await fetchLocal(origin(port));
+    const html = await response.text();
+    if (!html || response.status >= 500) return "starting";
+    if (html.includes("<title>Jarvis</title>") || html.includes("/_next/") || html.includes("__NEXT_DATA__") || html.includes("dataset.notch")) return "starting";
+    return "foreign";
+  } catch {
+    return "starting";
+  }
+}
+
 async function waitForStartingJarvis() {
   const started = Date.now();
   while (Date.now() - started < 30000) {
-    if (await jarvisReady(origin(FIRST_PORT))) return true;
-    if (await canListen(FIRST_PORT)) return false;
+    const kind = await portKind(FIRST_PORT);
+    if (kind === "jarvis") return true;
+    if (kind === "free" || kind === "foreign") return false;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   return false;
@@ -87,41 +103,49 @@ function processAlive(pid) {
   }
 }
 
-function acquireLock() {
-  try {
-    const fd = fs.openSync(LOCK_PATH, "wx");
-    fs.writeSync(fd, String(process.pid));
-    return fd;
-  } catch (error) {
-    if (error.code !== "EEXIST") throw error;
-    let owner = 0;
-    try {
-      owner = Number(fs.readFileSync(LOCK_PATH, "utf8"));
-    } catch {
-      owner = 0;
-    }
-    if (processAlive(owner)) return null;
-    try {
-      fs.unlinkSync(LOCK_PATH);
-    } catch {
-      return null;
-    }
-    return acquireLock();
-  }
+function holdLock() {
+  return new Promise((resolve) => {
+    const lock = net.createServer();
+    lock.once("error", () => resolve(null));
+    lock.listen(LOCK_PORT, "127.0.0.1", () => resolve(lock));
+  });
 }
 
-function releaseLock(fd) {
-  if (fd == null) return;
-  try {
-    fs.closeSync(fd);
-  } catch {
-    // The lock file is removed below.
+async function waitForLockOrJarvis() {
+  const started = Date.now();
+  while (Date.now() - started < 30000) {
+    const lock = await holdLock();
+    if (lock) return { lock, port: await findJarvis() };
+    const port = await findJarvis();
+    if (port) return { lock: null, port };
+    await new Promise((resolve) => setTimeout(resolve, 250));
   }
+  return { lock: null, port: null };
+}
+
+function electronStillRunning() {
   try {
-    fs.unlinkSync(LOCK_PATH);
+    const pid = Number(fs.readFileSync(ELECTRON_PID_PATH, "utf8"));
+    if (processAlive(pid)) return true;
   } catch {
-    // Another launch may already have replaced a stale lock.
+    // Fall through and look for the desktop process.
   }
+  if (process.platform === "win32") return false;
+  try {
+    for (const name of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      let cmd = "";
+      try {
+        cmd = fs.readFileSync(`/proc/${name}/cmdline`, "utf8");
+      } catch {
+        continue;
+      }
+      if (cmd.includes("electron") && (cmd.includes(`${path.sep}.`) || cmd.endsWith("\0.\0") || cmd.includes("\0.\0"))) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 function stopServer() {
@@ -129,45 +153,53 @@ function stopServer() {
   if (process.platform === "win32") {
     spawn("taskkill", ["/pid", String(server.pid), "/T", "/F"], { stdio: "ignore" });
   } else {
-    server.kill("SIGTERM");
+    try {
+      process.kill(-server.pid, "SIGTERM");
+    } catch {
+      server.kill("SIGTERM");
+    }
   }
 }
 
-let lockFd = acquireLock();
+let lock = await holdLock();
 let port = await findJarvis();
 let server = null;
 
-if (!port && lockFd == null) {
-  const started = Date.now();
-  while (!port && Date.now() - started < 30000) {
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    port = await findJarvis();
-  }
-  if (!port) {
+if (!lock) {
+  const waited = await waitForLockOrJarvis();
+  lock = waited.lock;
+  port = waited.port || port;
+  if (!lock && !port) {
     console.error("Jarvis is already starting.");
     process.exit(1);
   }
 }
 
-if (!port) {
+if (!port && lock) {
   if (await canListen(FIRST_PORT)) port = FIRST_PORT;
   else if (await waitForStartingJarvis()) port = FIRST_PORT;
   else if (await canListen(FIRST_PORT)) port = FIRST_PORT;
   else port = await freePort();
 }
 
+if (!port) {
+  console.error("Jarvis did not start.");
+  process.exit(1);
+}
+
 let url = origin(port);
 
-if (!(await jarvisReady(url))) {
+if (lock && !(await jarvisReady(url))) {
   server = spawn("npm", ["run", "dev", "--", "--hostname", "127.0.0.1", "--port", String(port)], {
     stdio: "inherit",
     shell: process.platform === "win32",
+    detached: process.platform !== "win32",
   });
   try {
     await waitForServer(url);
   } catch (error) {
     stopServer();
-    releaseLock(lockFd);
+    lock.close();
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);
   }
@@ -180,15 +212,29 @@ const app = spawn(electron, ["."], {
 
 function stop() {
   if (!app.killed) app.kill();
-  stopServer();
-  releaseLock(lockFd);
-  lockFd = null;
+}
+
+let finishing = false;
+
+async function finish(code) {
+  if (finishing) return;
+  finishing = true;
+  if (code === 2 && server) {
+    const started = Date.now();
+    while (!electronStillRunning() && Date.now() - started < 5000) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    while (electronStillRunning()) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+  }
+  if (code !== 2 || server) stopServer();
+  if (lock) lock.close();
+  process.exit(code === 2 ? 0 : (code ?? 0));
 }
 
 app.on("exit", (code) => {
-  stopServer();
-  releaseLock(lockFd);
-  process.exit(code ?? 0);
+  finish(code);
 });
 
 process.on("SIGINT", stop);
