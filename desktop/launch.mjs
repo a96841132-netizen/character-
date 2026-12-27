@@ -23,10 +23,25 @@ async function waitForServer() {
   throw new Error("Jarvis did not start on http://127.0.0.1:3000.");
 }
 
+function stopServer() {
+  if (!server?.pid || server.exitCode !== null) return;
+  if (process.platform === "win32") {
+    spawn("taskkill", ["/pid", String(server.pid), "/T", "/F"], { stdio: "ignore" });
+  } else {
+    server.kill("SIGTERM");
+  }
+}
+
 let server = null;
 if (!(await ready())) {
   server = spawn("npm", ["run", "dev"], { stdio: "inherit", shell: process.platform === "win32" });
-  await waitForServer();
+  try {
+    await waitForServer();
+  } catch (error) {
+    stopServer();
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  }
 }
 
 const app = spawn(electron, ["."], {
@@ -36,11 +51,11 @@ const app = spawn(electron, ["."], {
 
 function stop() {
   if (!app.killed) app.kill();
-  if (server && !server.killed) server.kill();
+  stopServer();
 }
 
 app.on("exit", (code) => {
-  if (server && !server.killed) server.kill();
+  stopServer();
   process.exit(code ?? 0);
 });
 

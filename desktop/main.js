@@ -1,11 +1,14 @@
-const { app, BrowserWindow, desktopCapturer, globalShortcut, ipcMain, screen, session } = require("electron");
+const { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, screen, session } = require("electron");
 
 const PAGE = process.env.JARVIS_URL || "http://127.0.0.1:3000";
 const SHORTCUT = "Alt+Control+J";
-const CLOSED = { width: 520, height: 62 };
+const CLOSED = { width: 520, height: 600 };
 const OPEN = { width: 620, height: 600 };
 
 let windowRef = null;
+let rendererReady = false;
+let pendingListen = false;
+let hitCheck = 0;
 
 function place(size) {
   if (!windowRef) return;
@@ -13,6 +16,9 @@ function place(size) {
   const x = Math.round(area.x + (area.width - size.width) / 2);
   const y = area.y;
   windowRef.setBounds({ x, y, width: size.width, height: size.height });
+  if (typeof windowRef.setShape === "function") {
+    windowRef.setShape([{ x: 0, y: 0, width: size.width, height: size.height }]);
+  }
 }
 
 function createWindow() {
@@ -36,29 +42,70 @@ function createWindow() {
     },
   });
   windowRef = window;
+  rendererReady = false;
   window.setAlwaysOnTop(true, "screen-saver");
   window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  window.setIgnoreMouseEvents(true, { forward: true });
   place(CLOSED);
   window.loadURL(`${PAGE}?notch=1`);
+  window.webContents.on("did-start-loading", () => {
+    rendererReady = false;
+  });
   window.on("closed", () => {
-    if (windowRef === window) windowRef = null;
+    if (windowRef === window) {
+      windowRef = null;
+      rendererReady = false;
+    }
   });
 }
 
-async function captureScreen() {
-  const sources = await desktopCapturer.getSources({
-    types: ["screen"],
-    thumbnailSize: { width: 1280, height: 800 },
-  });
-  const source = sources[0];
-  if (!source || source.thumbnail.isEmpty()) return "";
-  let quality = 80;
-  let url = jpegUrl(source.thumbnail, quality);
-  while (url.length > 1_200_000 && quality > 40) {
-    quality -= 15;
-    url = jpegUrl(source.thumbnail, quality);
+function sendListen() {
+  if (!windowRef) return;
+  if (!rendererReady) {
+    pendingListen = true;
+    return;
   }
-  return url;
+  pendingListen = false;
+  windowRef.webContents.send("listen");
+}
+
+function primarySource(sources, display) {
+  const id = String(display.id);
+  return sources.find((source) => String(source.display_id) === id) || sources[0];
+}
+
+async function captureScreen() {
+  const target = windowRef;
+  const bounds = target && !target.isDestroyed() ? target.getBounds() : null;
+  if (target && !target.isDestroyed()) target.hide();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  try {
+    const display = screen.getPrimaryDisplay();
+    const scale = Math.min(1, 1280 / Math.max(display.size.width, 1));
+    const sources = await desktopCapturer.getSources({
+      types: ["screen"],
+      thumbnailSize: {
+        width: Math.max(1, Math.round(display.size.width * scale)),
+        height: Math.max(1, Math.round(display.size.height * scale)),
+      },
+    });
+    const source = primarySource(sources, display);
+    if (!source || source.thumbnail.isEmpty()) return "";
+    let quality = 80;
+    let url = jpegUrl(source.thumbnail, quality);
+    while (url.length > 1_200_000 && quality > 40) {
+      quality -= 15;
+      url = jpegUrl(source.thumbnail, quality);
+    }
+    return url;
+  } finally {
+    if (target && !target.isDestroyed()) {
+      if (bounds) target.setBounds(bounds);
+      target.showInactive();
+      target.setAlwaysOnTop(true, "screen-saver");
+      target.setIgnoreMouseEvents(true, { forward: true });
+    }
+  }
 }
 
 function jpegUrl(image, quality) {
@@ -70,19 +117,66 @@ function listenFromAnywhere() {
   place(OPEN);
   windowRef.show();
   windowRef.focus();
-  windowRef.webContents.send("listen");
+  sendListen();
+}
+
+function allowedPermission(permission) {
+  return permission === "media" || permission === "microphone" || permission === "display-capture" || permission === "clipboard-sanitized-write";
 }
 
 app.whenReady().then(() => {
   session.defaultSession.setPermissionRequestHandler((_contents, permission, callback) => {
-    callback(permission === "media" || permission === "microphone" || permission === "display-capture");
+    callback(allowedPermission(permission));
   });
+  session.defaultSession.setPermissionCheckHandler((_contents, permission) => allowedPermission(permission));
   ipcMain.handle("capture-screen", () => captureScreen());
-  ipcMain.on("notch-open", (_event, open) => place(open ? OPEN : CLOSED));
+  ipcMain.handle("copy-text", (_event, text) => {
+    clipboard.writeText(String(text || "").slice(0, 8000));
+    return true;
+  });
+  ipcMain.on("renderer-ready", (event) => {
+    if (!windowRef || event.sender !== windowRef.webContents) return;
+    rendererReady = true;
+    if (pendingListen) sendListen();
+  });
+  ipcMain.on("notch-open", (event, payload) => {
+    if (!windowRef || event.sender !== windowRef.webContents) return;
+    const open = Boolean(payload && typeof payload === "object" ? payload.open : payload);
+    const measured = payload && typeof payload === "object" ? Number(payload.height) : NaN;
+    if (!open) {
+      place(CLOSED);
+      return;
+    }
+    const height = Number.isFinite(measured) && measured > 0
+      ? Math.max(CLOSED.height, Math.min(OPEN.height, Math.ceil(measured)))
+      : OPEN.height;
+    place({ width: OPEN.width, height });
+  });
   createWindow();
+  setInterval(followCursor, 40);
   const registered = globalShortcut.register(SHORTCUT, listenFromAnywhere);
   if (!registered) console.error(`Jarvis could not register ${SHORTCUT}.`);
 });
+
+function followCursor() {
+  const target = windowRef;
+  if (!target || target.isDestroyed() || !target.isVisible()) return;
+  const point = screen.getCursorScreenPoint();
+  const bounds = target.getBounds();
+  const x = point.x - bounds.x;
+  const y = point.y - bounds.y;
+  if (x < 0 || y < 0 || x >= bounds.width || y >= bounds.height) {
+    target.setIgnoreMouseEvents(true, { forward: true });
+    return;
+  }
+  const ticket = ++hitCheck;
+  target.webContents.executeJavaScript(
+    `(() => { const el = document.elementFromPoint(${Math.round(x)}, ${Math.round(y)}); return Boolean(el && el.closest(".notch-pill, .notch-body")); })()`,
+  ).then((hit) => {
+    if (ticket !== hitCheck || windowRef !== target || target.isDestroyed()) return;
+    target.setIgnoreMouseEvents(!hit, { forward: true });
+  }).catch(() => {});
+}
 
 app.on("will-quit", () => {
   globalShortcut.unregisterAll();

@@ -63,6 +63,12 @@ export default function JarvisApp() {
   const committedSpeechRef = useRef("");
   const questionRef = useRef("");
   const speechClosedRef = useRef(false);
+  const recorderRef = useRef(null);
+  const recordStreamRef = useRef(null);
+  const recordChunksRef = useRef([]);
+  const recordGenRef = useRef(0);
+  const recordPendingRef = useRef(false);
+  const desktopVoiceRef = useRef(false);
 
   const board = useMemo(() => new Chess(CHESS_FEN).board(), []);
 
@@ -77,19 +83,35 @@ export default function JarvisApp() {
     const bridge = window.jarvisDesktop;
     if (!bridge && !window.location.search.includes("notch=1")) return undefined;
     setDesktop(true);
+    desktopVoiceRef.current = Boolean(bridge);
     if (!bridge) return undefined;
     setScene("screen");
-    return bridge.onListen(() => {
+    const stop = bridge.onListen(() => {
       setScene("screen");
       setNotchOpen(true);
       startListeningRef.current();
     });
+    bridge.ready?.();
+    return stop;
   }, []);
 
   useEffect(() => {
-    if (!desktop || !window.jarvisDesktop?.setOpen) return;
-    const open = notchOpen || listening || busy || Boolean(answer) || Boolean(error) || Boolean(email);
-    window.jarvisDesktop.setOpen(open);
+    if (!desktop) return;
+    if (listening || busy || answer || error || email) setNotchOpen(true);
+  }, [desktop, listening, busy, answer, error, email]);
+
+  useEffect(() => {
+    if (!desktop || !window.jarvisDesktop?.setOpen) return undefined;
+    const open = notchOpen || listening || busy;
+    const report = () => {
+      const height = document.querySelector(".notch")?.getBoundingClientRect().height || 0;
+      window.jarvisDesktop.setOpen(open, height);
+    };
+    report();
+    const observer = new ResizeObserver(report);
+    const node = document.querySelector(".notch");
+    if (node) observer.observe(node);
+    return () => observer.disconnect();
   }, [desktop, notchOpen, listening, busy, answer, error, email]);
 
   useEffect(() => {
@@ -155,6 +177,23 @@ export default function JarvisApp() {
     setQuestion(value);
   }
 
+  function stopRecorder() {
+    recordGenRef.current += 1;
+    const recorder = recorderRef.current;
+    recorderRef.current = null;
+    const stream = recordStreamRef.current;
+    recordStreamRef.current = null;
+    recordChunksRef.current = [];
+    if (recorder && recorder.state !== "inactive") {
+      try {
+        recorder.stop();
+      } catch {
+        recorderRef.current = null;
+      }
+    }
+    stream?.getTracks().forEach((track) => track.stop());
+  }
+
   function closeSpeechSession() {
     speechClosedRef.current = true;
     holdRef.current = false;
@@ -162,6 +201,8 @@ export default function JarvisApp() {
     submitSpeechRef.current = false;
     listenBuffer.current = "";
     committedSpeechRef.current = "";
+    recordPendingRef.current = false;
+    stopRecorder();
     const recognition = recognitionRef.current;
     recognitionRef.current = null;
     if (recognition) {
@@ -354,7 +395,97 @@ export default function JarvisApp() {
     setScene("pdf");
   }
 
+  async function startDesktopListening() {
+    if (recorderRef.current || recordStreamRef.current || recordPendingRef.current) return;
+    const gen = recordGenRef.current + 1;
+    recordGenRef.current = gen;
+    recordPendingRef.current = true;
+    setNotchOpen(true);
+    setListening(true);
+    setError("");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (recordGenRef.current !== gen) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      const mime = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
+      const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      recordChunksRef.current = [];
+      recorder.ondataavailable = (event) => {
+        if (event.data?.size) recordChunksRef.current.push(event.data);
+      };
+      recordStreamRef.current = stream;
+      recorderRef.current = recorder;
+      recorder.start();
+    } catch {
+      if (recordGenRef.current !== gen) return;
+      recordStreamRef.current = null;
+      recorderRef.current = null;
+      setListening(false);
+      setError("Microphone access is blocked. Allow the microphone, or type the question.");
+    } finally {
+      if (recordGenRef.current === gen) recordPendingRef.current = false;
+    }
+  }
+
+  async function stopDesktopListening(submit) {
+    const recorder = recorderRef.current;
+    const stream = recordStreamRef.current;
+    recorderRef.current = null;
+    recordStreamRef.current = null;
+    setListening(false);
+    if (!recorder) {
+      recordGenRef.current += 1;
+      recordPendingRef.current = false;
+      stream?.getTracks().forEach((track) => track.stop());
+      setListening(false);
+      return;
+    }
+    const gen = recordGenRef.current;
+    const blob = await new Promise((resolve) => {
+      recorder.onstop = () => resolve(new Blob(recordChunksRef.current, { type: recorder.mimeType || "audio/webm" }));
+      try {
+        if (recorder.state !== "inactive") recorder.stop();
+        else resolve(new Blob(recordChunksRef.current, { type: recorder.mimeType || "audio/webm" }));
+      } catch {
+        resolve(new Blob([]));
+      }
+    });
+    stream?.getTracks().forEach((track) => track.stop());
+    recordChunksRef.current = [];
+    if (!submit || recordGenRef.current !== gen) return;
+    if (!blob.size) {
+      setError("I did not catch a question. Click Speak and try again, or type it.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const response = await fetch("/api/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": blob.type || "audio/webm" },
+        body: blob,
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Jarvis could not hear that. Type the question.");
+      const text = String(data.text || "").trim();
+      if (!text) setError("I did not catch a question. Click Speak and try again, or type it.");
+      else {
+        rememberQuestion(text);
+        await askRef.current(text);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Jarvis could not hear that. Type the question.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function startListening(keepTranscript) {
+    if (desktopVoiceRef.current) {
+      startDesktopListening();
+      return;
+    }
     const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Speech) {
       setError("This browser cannot hear speech. Type the question instead.");
@@ -446,6 +577,10 @@ export default function JarvisApp() {
   }
 
   function stopListening(submit) {
+    if (desktopVoiceRef.current) {
+      stopDesktopListening(Boolean(submit));
+      return;
+    }
     holdRef.current = false;
     micSessionRef.current = false;
     const recognition = recognitionRef.current;
@@ -486,7 +621,10 @@ export default function JarvisApp() {
     const href = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(email.subject)}&body=${encodeURIComponent(email.body)}`;
     if (href.length > 1800) {
       const draft = [`To: ${to}`, `Subject: ${email.subject}`, "", email.body].join("\n");
-      navigator.clipboard.writeText(draft).then(
+      const copied = window.jarvisDesktop?.copyText
+        ? window.jarvisDesktop.copyText(draft)
+        : navigator.clipboard.writeText(draft);
+      Promise.resolve(copied).then(
         () => setError("This draft is too long for a mail link, so it was copied. Paste it into your mail app."),
         () => setError("This draft is too long for a mail link. Copy it from the form and paste it into your mail app."),
       );
@@ -496,11 +634,18 @@ export default function JarvisApp() {
   }
 
   if (desktop) {
-    const open = notchOpen || listening || busy || Boolean(answer) || Boolean(error) || Boolean(email);
+    const open = notchOpen || listening || busy;
     const mood = listening ? " listening" : busy ? " busy" : error ? " alert" : "";
     return (
       <div className={`notch${open ? " open" : ""}${mood}`}>
-        <button className="notch-pill" type="button" onClick={() => setNotchOpen((value) => !value)}>
+        <button
+          className="notch-pill"
+          type="button"
+          onClick={() => {
+            if (listening || busy) return;
+            setNotchOpen((value) => !value);
+          }}
+        >
           <span className="notch-ticks" aria-hidden="true" />
           <span className="notch-brand"><i /> JARVIS</span>
           <span className="notch-core" aria-hidden="true"><b /></span>

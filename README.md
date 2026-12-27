@@ -17,9 +17,9 @@ To keep Jarvis at the top of the laptop, run:
 npm run desktop
 ```
 
-Jarvis sits in a notch at the top of the screen. Press **Alt+Control+J** from another window to ask about what is in front of you.
+Jarvis sits in a notch at the top of the screen. Press **Alt+Control+J** from another window to ask about what is in front of you. Click the notch again to close it after an answer.
 
-Live answers use `XAI_API_KEY`. When that variable is unset, Jarvis stays in sample mode: the chess board, worksheet, and email draft still work, and questions about other screens say that the live model is not connected. Reading the screen in front of you needs that key.
+Live answers use `XAI_API_KEY`. When that variable is unset, Jarvis stays in sample mode: the chess board, worksheet, and email draft still work, and questions about other screens say that the live model is not connected. Reading the screen in front of you, and desktop voice, need that key. On the desktop notch, click Speak, say the question, then click Stop.
 
 ## MakeCode project
 
