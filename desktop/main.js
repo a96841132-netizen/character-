@@ -1,9 +1,7 @@
 const { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, screen, session, shell } = require("electron");
-const fs = require("node:fs");
-const os = require("node:os");
-const path = require("node:path");
+const { pidPath, writePid, clearPid } = require("./state.js");
 
-const ELECTRON_PID_PATH = path.join(os.tmpdir(), "jarvis-electron.pid");
+const ELECTRON_PID_PATH = pidPath("electron.pid");
 
 const PAGE = localPage(process.env.JARVIS_URL || "http://127.0.0.1:3000");
 const PAGE_ORIGIN = new URL(PAGE).origin;
@@ -165,13 +163,9 @@ function allowedPermission(permission) {
 const singleInstance = app.requestSingleInstanceLock();
 if (!singleInstance) app.exit(2);
 else {
-  fs.writeFileSync(ELECTRON_PID_PATH, String(process.pid));
+  writePid(ELECTRON_PID_PATH, process.pid);
   app.on("will-quit", () => {
-    try {
-      if (fs.readFileSync(ELECTRON_PID_PATH, "utf8") === String(process.pid)) fs.unlinkSync(ELECTRON_PID_PATH);
-    } catch {
-      // The next launch can replace a leftover pid file.
-    }
+    clearPid(ELECTRON_PID_PATH, process.pid);
   });
 }
 

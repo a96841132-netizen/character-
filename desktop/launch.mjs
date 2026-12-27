@@ -2,16 +2,15 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
-import path from "node:path";
 
 const require = createRequire(import.meta.url);
 const electron = require("electron");
+const { pidPath, readPid, writePid, clearPid, ownedProcess } = require("./state.js");
 const FIRST_PORT = 3000;
 const LAST_PORT = 3019;
 const LOCK_PORT = 39271;
-const ELECTRON_PID_PATH = path.join(os.tmpdir(), "jarvis-electron.pid");
-const SERVER_PID_PATH = path.join(os.tmpdir(), "jarvis-server.pid");
+const ELECTRON_PID_PATH = pidPath("electron.pid");
+const SERVER_PID_PATH = pidPath("server.pid");
 
 function origin(port) {
   return `http://127.0.0.1:${port}`;
@@ -125,13 +124,8 @@ async function waitForLockOrJarvis() {
 }
 
 function electronStillRunning() {
-  let pid = 0;
-  try {
-    pid = Number(fs.readFileSync(ELECTRON_PID_PATH, "utf8").trim());
-  } catch {
-    return false;
-  }
-  if (!processAlive(pid)) return false;
+  const pid = readPid(ELECTRON_PID_PATH);
+  if (!processAlive(pid) || !ownedProcess(pid)) return false;
   if (process.platform !== "linux") return true;
   try {
     return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(electron);
@@ -140,25 +134,9 @@ function electronStillRunning() {
   }
 }
 
-function readPid(file) {
-  try {
-    return Number(fs.readFileSync(file, "utf8").trim());
-  } catch {
-    return 0;
-  }
-}
-
-function clearPid(file, pid) {
-  try {
-    if (readPid(file) === pid) fs.unlinkSync(file);
-  } catch {
-    // A later launch can replace a leftover pid file.
-  }
-}
-
 function desktopServerPid() {
   const pid = readPid(SERVER_PID_PATH);
-  if (!processAlive(pid)) return 0;
+  if (!processAlive(pid) || !ownedProcess(pid)) return 0;
   if (process.platform !== "linux") return pid;
   try {
     const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
@@ -169,7 +147,7 @@ function desktopServerPid() {
 }
 
 function stopPid(pid) {
-  if (!pid) return;
+  if (!pid || !ownedProcess(pid)) return;
   if (process.platform === "win32") {
     spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
     return;
@@ -231,7 +209,7 @@ if (!(await jarvisReady(url))) {
     shell: process.platform === "win32",
     detached: process.platform !== "win32",
   });
-  if (server.pid) fs.writeFileSync(SERVER_PID_PATH, String(server.pid));
+  if (server.pid) writePid(SERVER_PID_PATH, server.pid);
   try {
     await waitForServer(url);
   } catch (error) {
