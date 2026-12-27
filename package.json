@@ -3,9 +3,9 @@
   "private": true,
   "main": "desktop/main.js",
   "scripts": {
-    "dev": "node scripts/copy-pdf-worker.mjs && next dev",
+    "dev": "node scripts/copy-pdf-worker.mjs && node scripts/serve-local.mjs dev",
     "build": "node scripts/copy-pdf-worker.mjs && next build",
-    "start": "next start",
+    "start": "node scripts/serve-local.mjs start",
     "desktop": "node desktop/launch.mjs"
   },
   "dependencies": {

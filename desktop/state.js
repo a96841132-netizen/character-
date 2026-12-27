@@ -247,7 +247,7 @@ function listenerPid(port) {
 
 function looksLikeNext(pid) {
   const command = processCommand(pid);
-  if (!/next-server/i.test(command) && !command.includes("node_modules/next") && !command.includes("node_modules\\next") && !/(?:^|[\\/\s])next(?:\.cmd|\.js)?(?:\s|$)/i.test(command)) {
+  if (!command.includes("serve-local.mjs") && !/next-server/i.test(command) && !command.includes("node_modules/next") && !command.includes("node_modules\\next") && !/(?:^|[\\/\s])next(?:\.cmd|\.js)?(?:\s|$)/i.test(command)) {
     return false;
   }
   if (process.platform !== "linux") return true;
