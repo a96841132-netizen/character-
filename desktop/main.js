@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, screen, session } = require("electron");
+const { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, screen, session, shell } = require("electron");
 
 const PAGE = localPage(process.env.JARVIS_URL || "http://127.0.0.1:3000");
 const PAGE_ORIGIN = new URL(PAGE).origin;
@@ -73,7 +73,9 @@ function createWindow() {
   window.loadURL(`${PAGE}/?notch=1`);
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", (event, url) => {
-    if (!sameOrigin(url)) event.preventDefault();
+    if (sameOrigin(url)) return;
+    event.preventDefault();
+    if (url.startsWith("mailto:") && url.length <= 1800) shell.openExternal(url);
   });
   window.webContents.on("will-redirect", (event, url) => {
     if (!sameOrigin(url)) event.preventDefault();
@@ -155,7 +157,17 @@ function allowedPermission(permission) {
   return permission === "media" || permission === "microphone" || permission === "display-capture" || permission === "clipboard-sanitized-write";
 }
 
+const singleInstance = app.requestSingleInstanceLock();
+if (!singleInstance) app.quit();
+
+app.on("second-instance", () => {
+  if (!windowRef || windowRef.isDestroyed()) return;
+  windowRef.show();
+  windowRef.focus();
+});
+
 app.whenReady().then(() => {
+  if (!singleInstance) return;
   session.defaultSession.setPermissionRequestHandler((_contents, permission, callback, details) => {
     callback(allowedPermission(permission) && sameOrigin(details?.requestingUrl || ""));
   });

@@ -50,6 +50,35 @@ async function waitForServer(base) {
   throw new Error(`Jarvis did not start on ${base}.`);
 }
 
+async function findJarvis() {
+  for (let port = 3000; port <= 3019; port += 1) {
+    if (await jarvisReady(origin(port))) return port;
+  }
+  return null;
+}
+
+async function answersHttp(base) {
+  try {
+    await fetch(base, { redirect: "manual" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForStartingJarvis() {
+  const started = Date.now();
+  let answeredAt = 0;
+  while (Date.now() - started < 30000) {
+    if (await jarvisReady(origin(3000))) return true;
+    if (await canListen(3000)) return false;
+    if (!answeredAt && await answersHttp(origin(3000))) answeredAt = Date.now();
+    if (answeredAt && Date.now() - answeredAt > 8000) return false;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return false;
+}
+
 function stopServer() {
   if (!server?.pid || server.exitCode !== null) return;
   if (process.platform === "win32") {
@@ -59,13 +88,19 @@ function stopServer() {
   }
 }
 
-let port = 3000;
-let url = origin(port);
+let port = await findJarvis();
 let server = null;
 
+if (!port) {
+  if (await canListen(3000)) port = 3000;
+  else if (await waitForStartingJarvis()) port = 3000;
+  else if (await canListen(3000)) port = 3000;
+  else port = await freePort(3001);
+}
+
+let url = origin(port);
+
 if (!(await jarvisReady(url))) {
-  if (!(await canListen(port))) port = await freePort(3001);
-  url = origin(port);
   server = spawn("npm", ["run", "dev", "--", "--hostname", "127.0.0.1", "--port", String(port)], {
     stdio: "inherit",
     shell: process.platform === "win32",
