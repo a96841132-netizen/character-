@@ -23,7 +23,6 @@ function fetchLocal(url) {
 async function jarvisReady(base) {
   try {
     const port = Number(new URL(base).port);
-    if (!trustedJarvisListener(port)) return false;
     const status = await fetchLocal(`${base}/api/status`);
     if (!status.ok) return false;
     const data = await status.json();
@@ -31,7 +30,8 @@ async function jarvisReady(base) {
     const page = await fetchLocal(`${base}/?notch=1`);
     if (!page.ok) return false;
     const html = await page.text();
-    return html.includes("<title>Jarvis</title>") && html.includes("dataset.notch");
+    if (!html.includes("<title>Jarvis</title>") || !html.includes("dataset.notch")) return false;
+    return trustedJarvisListener(port);
   } catch {
     return false;
   }
