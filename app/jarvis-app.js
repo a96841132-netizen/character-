@@ -68,6 +68,7 @@ export default function JarvisApp() {
   const recordChunksRef = useRef([]);
   const recordGenRef = useRef(0);
   const recordPendingRef = useRef(false);
+  const transcribingRef = useRef(false);
   const desktopVoiceRef = useRef(false);
 
   const board = useMemo(() => new Chess(CHESS_FEN).board(), []);
@@ -397,6 +398,7 @@ export default function JarvisApp() {
 
   async function startDesktopListening() {
     if (recorderRef.current || recordStreamRef.current || recordPendingRef.current) return;
+    if (askingRef.current || transcribingRef.current) return;
     const gen = recordGenRef.current + 1;
     recordGenRef.current = gen;
     recordPendingRef.current = true;
@@ -411,9 +413,10 @@ export default function JarvisApp() {
       }
       const mime = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
       const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
-      recordChunksRef.current = [];
+      const chunks = [];
+      recordChunksRef.current = chunks;
       recorder.ondataavailable = (event) => {
-        if (event.data?.size) recordChunksRef.current.push(event.data);
+        if (event.data?.size) chunks.push(event.data);
       };
       recordStreamRef.current = stream;
       recorderRef.current = recorder;
@@ -430,12 +433,15 @@ export default function JarvisApp() {
   }
 
   async function stopDesktopListening(submit) {
+    holdRef.current = false;
     const recorder = recorderRef.current;
     const stream = recordStreamRef.current;
+    const chunks = recordChunksRef.current;
     recorderRef.current = null;
     recordStreamRef.current = null;
     setListening(false);
     if (!recorder) {
+      if (!recordPendingRef.current) return;
       recordGenRef.current += 1;
       recordPendingRef.current = false;
       stream?.getTracks().forEach((track) => track.stop());
@@ -444,21 +450,22 @@ export default function JarvisApp() {
     }
     const gen = recordGenRef.current;
     const blob = await new Promise((resolve) => {
-      recorder.onstop = () => resolve(new Blob(recordChunksRef.current, { type: recorder.mimeType || "audio/webm" }));
+      recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || "audio/webm" }));
       try {
         if (recorder.state !== "inactive") recorder.stop();
-        else resolve(new Blob(recordChunksRef.current, { type: recorder.mimeType || "audio/webm" }));
+        else resolve(new Blob(chunks, { type: recorder.mimeType || "audio/webm" }));
       } catch {
         resolve(new Blob([]));
       }
     });
     stream?.getTracks().forEach((track) => track.stop());
-    recordChunksRef.current = [];
+    if (recordChunksRef.current === chunks) recordChunksRef.current = [];
     if (!submit || recordGenRef.current !== gen) return;
     if (!blob.size) {
       setError("I did not catch a question. Click Speak and try again, or type it.");
       return;
     }
+    transcribingRef.current = true;
     setBusy(true);
     try {
       const response = await fetch("/api/transcribe", {
@@ -477,7 +484,8 @@ export default function JarvisApp() {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Jarvis could not hear that. Type the question.");
     } finally {
-      setBusy(false);
+      transcribingRef.current = false;
+      if (!askingRef.current) setBusy(false);
     }
   }
 
@@ -625,7 +633,9 @@ export default function JarvisApp() {
         ? window.jarvisDesktop.copyText(draft)
         : navigator.clipboard.writeText(draft);
       Promise.resolve(copied).then(
-        () => setError("This draft is too long for a mail link, so it was copied. Paste it into your mail app."),
+        (ok) => setError(ok === false
+          ? "This draft is too long to copy. Copy it from the form and paste it into your mail app."
+          : "This draft is too long for a mail link, so it was copied. Paste it into your mail app."),
         () => setError("This draft is too long for a mail link. Copy it from the form and paste it into your mail app."),
       );
       return;
@@ -670,6 +680,7 @@ export default function JarvisApp() {
               <button
                 type="button"
                 className={listening ? "mic hot" : "mic"}
+                disabled={busy && !listening}
                 onClick={() => (listening ? stopListening(true) : startListening())}
               >
                 {listening ? "Stop" : "Speak"}

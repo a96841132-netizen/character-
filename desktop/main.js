@@ -2,7 +2,7 @@ const { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain,
 
 const PAGE = process.env.JARVIS_URL || "http://127.0.0.1:3000";
 const SHORTCUT = "Alt+Control+J";
-const CLOSED = { width: 520, height: 600 };
+const CLOSED = { width: 620, height: 600 };
 const OPEN = { width: 620, height: 600 };
 
 let windowRef = null;
@@ -77,6 +77,7 @@ function primarySource(sources, display) {
 async function captureScreen() {
   const target = windowRef;
   const bounds = target && !target.isDestroyed() ? target.getBounds() : null;
+  hitCheck += 1;
   if (target && !target.isDestroyed()) target.hide();
   await new Promise((resolve) => setTimeout(resolve, 80));
   try {
@@ -131,7 +132,9 @@ app.whenReady().then(() => {
   session.defaultSession.setPermissionCheckHandler((_contents, permission) => allowedPermission(permission));
   ipcMain.handle("capture-screen", () => captureScreen());
   ipcMain.handle("copy-text", (_event, text) => {
-    clipboard.writeText(String(text || "").slice(0, 8000));
+    const value = String(text || "");
+    if (value.length > 20000) return false;
+    clipboard.writeText(value);
     return true;
   });
   ipcMain.on("renderer-ready", (event) => {
@@ -160,12 +163,16 @@ app.whenReady().then(() => {
 
 function followCursor() {
   const target = windowRef;
-  if (!target || target.isDestroyed() || !target.isVisible()) return;
+  if (!target || target.isDestroyed() || !target.isVisible()) {
+    hitCheck += 1;
+    return;
+  }
   const point = screen.getCursorScreenPoint();
   const bounds = target.getBounds();
   const x = point.x - bounds.x;
   const y = point.y - bounds.y;
   if (x < 0 || y < 0 || x >= bounds.width || y >= bounds.height) {
+    hitCheck += 1;
     target.setIgnoreMouseEvents(true, { forward: true });
     return;
   }
