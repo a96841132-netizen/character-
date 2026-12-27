@@ -33,6 +33,7 @@ let internalPort = 0;
 let child = null;
 let trustedInternalPid = 0;
 let nextStarts = 0;
+let stopping = false;
 startNext(await freePort());
 
 gate.on("error", (error) => {
@@ -82,15 +83,19 @@ function startNext(chosenPort) {
   trustedInternalPid = 0;
   const spawned = spawn(process.execPath, [nextBin, mode, "--hostname", "127.0.0.1", "--port", String(internalPort)], {
     stdio: "inherit",
+    detached: process.platform !== "win32",
     env: { ...process.env, JARVIS_GATE_SECRET: secret },
   });
   child = spawned;
   spawned.on("exit", (code) => {
-    if (child !== spawned) return;
-    if (!trustedInternalPid && code && nextStarts < 5) {
-      void freePort().then((nextPort) => {
-        if (child === spawned) startNext(nextPort);
-      }, () => shutdown(code ?? 1));
+    if (stopping || child !== spawned) return;
+    if (!trustedInternalPid && code && nextStarts < 8) {
+      setTimeout(() => {
+        if (stopping || child !== spawned) return;
+        void freePort().then((nextPort) => {
+          if (!stopping && child === spawned) startNext(nextPort);
+        }, () => shutdown(code ?? 1));
+      }, 400);
       return;
     }
     shutdown(code ?? 0);
@@ -201,20 +206,20 @@ function clientEndpoint(name, clientPort, serverPort) {
 function peerPid(clientPort, serverPort) {
   if (process.platform === "linux") return linuxPeerPid(clientPort, serverPort);
   if (process.platform === "win32") {
-    const out = commandOutput("netstat", ["-ano", "-p", "TCP"]);
+    const out = commandOutput("netstat", ["-ano"]);
     for (const line of out.split("\n")) {
       const parts = line.trim().split(/\s+/);
-      if (parts.length < 5 || parts[0] !== "TCP" || parts[3] !== "ESTABLISHED") continue;
+      if (parts.length < 5 || parts[0] !== "TCP") continue;
       const local = parts[1] || "";
       const remote = parts[2] || "";
       if (endpointPort(local) === String(clientPort) && endpointPort(remote) === String(serverPort)) {
-        const pid = Number(parts[4]);
+        const pid = Number(parts[parts.length - 1]);
         if (pid && pid !== process.pid) return pid;
       }
     }
     return 0;
   }
-  const out = commandOutput("lsof", ["-nP", `-iTCP:${clientPort}`, "-sTCP:ESTABLISHED"]);
+  const out = commandOutput("lsof", ["-nP", "-a", `-iTCP:${clientPort}`, "-sTCP:ESTABLISHED"]);
   for (const line of out.split("\n").slice(1)) {
     const parts = line.trim().split(/\s+/);
     const name = parts.find((part) => part.includes("->")) || "";
@@ -228,19 +233,32 @@ function peerPid(clientPort, serverPort) {
 function listenerPid(listenPort) {
   if (process.platform === "linux") return linuxListenerPid(listenPort);
   if (process.platform === "win32") {
-    const out = commandOutput("netstat", ["-ano", "-p", "TCP"]);
+    const out = commandOutput("netstat", ["-ano"]);
+    let wildcard = 0;
     for (const line of out.split("\n")) {
       const parts = line.trim().split(/\s+/);
-      if (parts.length < 5 || parts[0] !== "TCP" || parts[3] !== "LISTENING") continue;
+      if (parts.length < 5 || parts[0] !== "TCP") continue;
       const local = parts[1] || "";
-      if (endpointPort(local) === String(listenPort) && (local.startsWith("127.0.0.1:") || local.startsWith("[::1]:") || local.startsWith("0.0.0.0:") || local.startsWith("[::]:"))) {
-        return Number(parts[4]) || 0;
-      }
+      const remote = parts[2] || "";
+      if (endpointPort(local) !== String(listenPort) || endpointPort(remote) !== "0") continue;
+      const pid = Number(parts[parts.length - 1]) || 0;
+      if (!pid) continue;
+      if (local.startsWith("127.0.0.1:") || local.startsWith("[::1]:")) return pid;
+      if (local.startsWith("0.0.0.0:") || local.startsWith("[::]:")) wildcard = pid;
     }
-    return 0;
+    return wildcard;
   }
-  const out = commandOutput("lsof", ["-nP", `-iTCP:${listenPort}`, "-sTCP:LISTEN", "-t"]);
-  return Number(out.trim().split("\n")[0]) || 0;
+  const out = commandOutput("lsof", ["-nP", "-a", `-iTCP:${listenPort}`, "-sTCP:LISTEN"]);
+  let wildcard = 0;
+  for (const line of out.split("\n").slice(1)) {
+    const parts = line.trim().split(/\s+/);
+    const name = parts.find((part) => part.endsWith(`:${listenPort}`) || part === `*:${listenPort}`) || "";
+    const pid = Number(parts[1]) || 0;
+    if (!pid) continue;
+    if (name === `127.0.0.1:${listenPort}` || name === `[::1]:${listenPort}`) return pid;
+    if (name === `*:${listenPort}` || name === `[::]:${listenPort}`) wildcard = pid;
+  }
+  return wildcard;
 }
 
 function parentPid(pid) {
@@ -325,14 +343,13 @@ function localPageRequest(req) {
 
 function peerOwnedByUs(req) {
   const socket = req.socket;
-  if (socket.jarvisPeerChecked) return socket.jarvisPeerAllowed;
+  if (socket.jarvisPeerAllowed) return true;
   let allowed = false;
   if (loopback(socket.remoteAddress || "")) {
     const pid = peerPid(socket.remotePort, socket.localPort);
     allowed = ownedByUs(pid);
   }
-  socket.jarvisPeerChecked = true;
-  socket.jarvisPeerAllowed = allowed;
+  if (allowed) socket.jarvisPeerAllowed = true;
   return allowed;
 }
 
@@ -405,10 +422,53 @@ gate.on("upgrade", (req, socket, head) => {
   socket.on("error", () => upstream.destroy());
 });
 
+function signalNext(force) {
+  if (!child?.pid) return;
+  if (process.platform === "win32") {
+    const args = ["/pid", String(child.pid), "/T"];
+    if (force) args.push("/F");
+    try {
+      execFileSync("taskkill", args, { stdio: "ignore" });
+    } catch {
+      // The Next process already exited.
+    }
+    return;
+  }
+  try {
+    process.kill(-child.pid, force ? "SIGKILL" : "SIGTERM");
+  } catch {
+    try {
+      child.kill(force ? "SIGKILL" : "SIGTERM");
+    } catch {
+      // The Next process already exited.
+    }
+  }
+}
+
+function nextTreeAlive() {
+  if (!child?.pid) return false;
+  if (processAlive(child.pid)) return true;
+  if (process.platform === "win32") return false;
+  try {
+    process.kill(-child.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function shutdown(code) {
-  if (child && child.exitCode === null) child.kill("SIGTERM");
+  if (stopping) return;
+  stopping = true;
+  signalNext(false);
   gate.close();
-  process.exit(code);
+  const started = Date.now();
+  const timer = setInterval(() => {
+    if (nextTreeAlive() && Date.now() - started < 5000) return;
+    clearInterval(timer);
+    if (nextTreeAlive()) signalNext(true);
+    process.exit(code);
+  }, 100);
 }
 
 function stop() {
