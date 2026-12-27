@@ -11,6 +11,7 @@ const FIRST_PORT = 3000;
 const LAST_PORT = 3019;
 const LOCK_PORT = 39271;
 const ELECTRON_PID_PATH = path.join(os.tmpdir(), "jarvis-electron.pid");
+const SERVER_PID_PATH = path.join(os.tmpdir(), "jarvis-server.pid");
 
 function origin(port) {
   return `http://127.0.0.1:${port}`;
@@ -124,41 +125,72 @@ async function waitForLockOrJarvis() {
 }
 
 function electronStillRunning() {
+  let pid = 0;
   try {
-    const pid = Number(fs.readFileSync(ELECTRON_PID_PATH, "utf8"));
-    if (processAlive(pid)) return true;
-  } catch {
-    // Fall through and look for the desktop process.
-  }
-  if (process.platform === "win32") return false;
-  try {
-    for (const name of fs.readdirSync("/proc")) {
-      if (!/^\d+$/.test(name)) continue;
-      let cmd = "";
-      try {
-        cmd = fs.readFileSync(`/proc/${name}/cmdline`, "utf8");
-      } catch {
-        continue;
-      }
-      if (cmd.includes("electron") && (cmd.includes(`${path.sep}.`) || cmd.endsWith("\0.\0") || cmd.includes("\0.\0"))) return true;
-    }
+    pid = Number(fs.readFileSync(ELECTRON_PID_PATH, "utf8").trim());
   } catch {
     return false;
   }
-  return false;
+  if (!processAlive(pid)) return false;
+  if (process.platform !== "linux") return true;
+  try {
+    return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(electron);
+  } catch {
+    return false;
+  }
+}
+
+function readPid(file) {
+  try {
+    return Number(fs.readFileSync(file, "utf8").trim());
+  } catch {
+    return 0;
+  }
+}
+
+function clearPid(file, pid) {
+  try {
+    if (readPid(file) === pid) fs.unlinkSync(file);
+  } catch {
+    // A later launch can replace a leftover pid file.
+  }
+}
+
+function desktopServerPid() {
+  const pid = readPid(SERVER_PID_PATH);
+  if (!processAlive(pid)) return 0;
+  if (process.platform !== "linux") return pid;
+  try {
+    const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    return cmd.includes("npm") || cmd.includes("next") ? pid : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function stopPid(pid) {
+  if (!pid) return;
+  if (process.platform === "win32") {
+    spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      // The server already exited.
+    }
+  }
 }
 
 function stopServer() {
-  if (!server?.pid || server.exitCode !== null) return;
-  if (process.platform === "win32") {
-    spawn("taskkill", ["/pid", String(server.pid), "/T", "/F"], { stdio: "ignore" });
-  } else {
-    try {
-      process.kill(-server.pid, "SIGTERM");
-    } catch {
-      server.kill("SIGTERM");
-    }
-  }
+  if (server?.pid && server.exitCode === null) stopPid(server.pid);
+  const recorded = desktopServerPid();
+  if (recorded) stopPid(recorded);
+  if (server?.pid) clearPid(SERVER_PID_PATH, server.pid);
+  else if (recorded) clearPid(SERVER_PID_PATH, recorded);
 }
 
 let lock = await holdLock();
@@ -168,7 +200,7 @@ let server = null;
 if (!lock) {
   const waited = await waitForLockOrJarvis();
   lock = waited.lock;
-  port = waited.port || port;
+  port = waited.port;
   if (!lock && !port) {
     console.error("Jarvis is already starting.");
     process.exit(1);
@@ -189,12 +221,17 @@ if (!port) {
 
 let url = origin(port);
 
-if (lock && !(await jarvisReady(url))) {
+if (!(await jarvisReady(url))) {
+  if (!lock) {
+    console.error("Jarvis did not start.");
+    process.exit(1);
+  }
   server = spawn("npm", ["run", "dev", "--", "--hostname", "127.0.0.1", "--port", String(port)], {
     stdio: "inherit",
     shell: process.platform === "win32",
     detached: process.platform !== "win32",
   });
+  if (server.pid) fs.writeFileSync(SERVER_PID_PATH, String(server.pid));
   try {
     await waitForServer(url);
   } catch (error) {
