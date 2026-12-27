@@ -120,6 +120,10 @@ async function waitForLockOrJarvis() {
   while (Date.now() - started < 30000) {
     const lock = await holdLock();
     if (lock) return { lock, port: await findJarvis() };
+    if (!jarvisElectronRunning()) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      continue;
+    }
     const port = await findJarvis();
     if (port) return { lock: null, port };
     await new Promise((resolve) => setTimeout(resolve, 250));
