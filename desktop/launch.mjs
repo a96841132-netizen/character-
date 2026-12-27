@@ -1,26 +1,53 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
+import net from "node:net";
 
 const require = createRequire(import.meta.url);
 const electron = require("electron");
-const url = "http://127.0.0.1:3000";
 
-async function ready() {
+function origin(port) {
+  return `http://127.0.0.1:${port}`;
+}
+
+async function jarvisReady(base) {
   try {
-    const response = await fetch(url);
-    return response.ok;
+    const status = await fetch(`${base}/api/status`, { redirect: "manual" });
+    if (!status.ok) return false;
+    const data = await status.json();
+    if (!data || typeof data.live !== "boolean") return false;
+    const page = await fetch(`${base}/?notch=1`, { redirect: "manual" });
+    if (!page.ok) return false;
+    const html = await page.text();
+    return html.includes("<title>Jarvis</title>") && html.includes("dataset.notch");
   } catch {
     return false;
   }
 }
 
-async function waitForServer() {
+function canListen(port) {
+  return new Promise((resolve) => {
+    const probe = net.createServer();
+    probe.once("error", () => resolve(false));
+    probe.listen(port, "127.0.0.1", () => {
+      probe.close(() => resolve(true));
+    });
+  });
+}
+
+async function freePort(start) {
+  for (let port = start; port < start + 20; port += 1) {
+    if (await canListen(port)) return port;
+  }
+  throw new Error("Jarvis could not find a free local port.");
+}
+
+async function waitForServer(base) {
   const started = Date.now();
   while (Date.now() - started < 30000) {
-    if (await ready()) return;
+    if (await jarvisReady(base)) return;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  throw new Error("Jarvis did not start on http://127.0.0.1:3000.");
+  throw new Error(`Jarvis did not start on ${base}.`);
 }
 
 function stopServer() {
@@ -32,11 +59,19 @@ function stopServer() {
   }
 }
 
+let port = 3000;
+let url = origin(port);
 let server = null;
-if (!(await ready())) {
-  server = spawn("npm", ["run", "dev"], { stdio: "inherit", shell: process.platform === "win32" });
+
+if (!(await jarvisReady(url))) {
+  if (!(await canListen(port))) port = await freePort(3001);
+  url = origin(port);
+  server = spawn("npm", ["run", "dev", "--", "--hostname", "127.0.0.1", "--port", String(port)], {
+    stdio: "inherit",
+    shell: process.platform === "win32",
+  });
   try {
-    await waitForServer();
+    await waitForServer(url);
   } catch (error) {
     stopServer();
     console.error(error instanceof Error ? error.message : error);

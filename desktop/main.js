@@ -1,6 +1,7 @@
 const { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, screen, session } = require("electron");
 
-const PAGE = process.env.JARVIS_URL || "http://127.0.0.1:3000";
+const PAGE = localPage(process.env.JARVIS_URL || "http://127.0.0.1:3000");
+const PAGE_ORIGIN = new URL(PAGE).origin;
 const SHORTCUT = "Alt+Control+J";
 const CLOSED = { width: 620, height: 600 };
 const OPEN = { width: 620, height: 600 };
@@ -9,6 +10,28 @@ let windowRef = null;
 let rendererReady = false;
 let pendingListen = false;
 let hitCheck = 0;
+
+function localPage(value) {
+  const url = new URL(value);
+  if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.username || url.password) {
+    throw new Error("Jarvis only loads from http://127.0.0.1.");
+  }
+  return url.origin;
+}
+
+function sameOrigin(value) {
+  try {
+    return new URL(value).origin === PAGE_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
+function fromJarvis(event) {
+  if (!windowRef || event.sender !== windowRef.webContents) return false;
+  const raw = event.senderFrame?.url || event.sender.getURL();
+  return sameOrigin(raw);
+}
 
 function place(size) {
   if (!windowRef) return;
@@ -47,7 +70,14 @@ function createWindow() {
   window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   window.setIgnoreMouseEvents(true, { forward: true });
   place(CLOSED);
-  window.loadURL(`${PAGE}?notch=1`);
+  window.loadURL(`${PAGE}/?notch=1`);
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.webContents.on("will-navigate", (event, url) => {
+    if (!sameOrigin(url)) event.preventDefault();
+  });
+  window.webContents.on("will-redirect", (event, url) => {
+    if (!sameOrigin(url)) event.preventDefault();
+  });
   window.webContents.on("did-start-loading", () => {
     rendererReady = false;
   });
@@ -126,24 +156,30 @@ function allowedPermission(permission) {
 }
 
 app.whenReady().then(() => {
-  session.defaultSession.setPermissionRequestHandler((_contents, permission, callback) => {
-    callback(allowedPermission(permission));
+  session.defaultSession.setPermissionRequestHandler((_contents, permission, callback, details) => {
+    callback(allowedPermission(permission) && sameOrigin(details?.requestingUrl || ""));
   });
-  session.defaultSession.setPermissionCheckHandler((_contents, permission) => allowedPermission(permission));
-  ipcMain.handle("capture-screen", () => captureScreen());
-  ipcMain.handle("copy-text", (_event, text) => {
+  session.defaultSession.setPermissionCheckHandler((_contents, permission, requestingOrigin) => (
+    allowedPermission(permission) && sameOrigin(requestingOrigin)
+  ));
+  ipcMain.handle("capture-screen", (event) => {
+    if (!fromJarvis(event)) return "";
+    return captureScreen();
+  });
+  ipcMain.handle("copy-text", (event, text) => {
+    if (!fromJarvis(event)) return false;
     const value = String(text || "");
     if (value.length > 20000) return false;
     clipboard.writeText(value);
     return true;
   });
   ipcMain.on("renderer-ready", (event) => {
-    if (!windowRef || event.sender !== windowRef.webContents) return;
+    if (!fromJarvis(event)) return;
     rendererReady = true;
     if (pendingListen) sendListen();
   });
   ipcMain.on("notch-open", (event, payload) => {
-    if (!windowRef || event.sender !== windowRef.webContents) return;
+    if (!fromJarvis(event)) return;
     const open = Boolean(payload && typeof payload === "object" ? payload.open : payload);
     const measured = payload && typeof payload === "object" ? Number(payload.height) : NaN;
     if (!open) {
