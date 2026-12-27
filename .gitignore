@@ -10,3 +10,8 @@ _site
 *.tgz
 .header.json
 .simstate.json
+
+# Next.js
+.next
+out
+public/pdf.worker.min.mjs

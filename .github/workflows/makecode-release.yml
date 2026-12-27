@@ -9,6 +9,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write  # Required for gh release upload
+    defaults:
+      run:
+        working-directory: makecode
 
     steps:
       - uses: actions/checkout@v5
