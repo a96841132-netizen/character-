@@ -147,10 +147,9 @@ function jarvisElectronProcess() {
     for (const name of fs.readdirSync("/proc")) {
       if (!/^\d+$/.test(name)) continue;
       const pid = Number(name);
-      if (!ownedProcess(pid)) continue;
       try {
         const command = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
-        if (mainElectronCommand(command)) return true;
+        if (mainElectronCommand(command) && ownedProcess(pid)) return true;
       } catch {
         // The process exited while its command line was being read.
       }
@@ -167,7 +166,7 @@ function jarvisElectronProcess() {
       if (space < 0) continue;
       const pid = Number(trimmed.slice(0, space));
       const command = trimmed.slice(space + 1);
-      if (pid && ownedProcess(pid) && mainElectronCommand(command)) return true;
+      if (pid && mainElectronCommand(command) && ownedProcess(pid)) return true;
     }
   } catch {
     return false;
@@ -179,12 +178,9 @@ function jarvisElectronRunning() {
   return electronStillRunning() || jarvisElectronProcess();
 }
 
-async function otherLauncherActive() {
-  if (lock) return false;
-  const probe = await holdLock();
-  if (!probe) return true;
-  probe.close();
-  return false;
+async function claimIdleLock() {
+  if (lock) return null;
+  return holdLock();
 }
 
 function processCommand(pid) {
@@ -346,8 +342,10 @@ async function finish(code) {
     }
   }
   if (server) stopServer();
-  else if (code !== 2) {
-    if (!jarvisElectronRunning() && !(await otherLauncherActive())) stopServer();
+  else if (code !== 2 && !jarvisElectronRunning()) {
+    const claimed = await claimIdleLock();
+    if ((lock || claimed) && !jarvisElectronRunning()) stopServer();
+    if (claimed) claimed.close();
   }
   if (lock) lock.close();
   process.exit(code === 2 ? 0 : (code ?? 0));
