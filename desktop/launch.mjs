@@ -5,7 +5,7 @@ import net from "node:net";
 
 const require = createRequire(import.meta.url);
 const electron = require("electron");
-const { pidPath, readPid, clearPid, readPrivate, writePrivate, clearPrivate, ownedProcess } = require("./state.js");
+const { pidPath, readPid, clearPid, readPrivate, writePrivate, clearPrivate, ownedProcess, trustedJarvisListener } = require("./state.js");
 const FIRST_PORT = 3000;
 const LAST_PORT = 3019;
 const LOCK_PORT = 39271;
@@ -22,6 +22,8 @@ function fetchLocal(url) {
 
 async function jarvisReady(base) {
   try {
+    const port = Number(new URL(base).port);
+    if (!trustedJarvisListener(port)) return false;
     const status = await fetchLocal(`${base}/api/status`);
     if (!status.ok) return false;
     const data = await status.json();
@@ -75,7 +77,9 @@ async function portKind(port) {
     const response = await fetchLocal(origin(port));
     const html = await response.text();
     if (!html || response.status >= 500) return "starting";
-    if (html.includes("<title>Jarvis</title>") || html.includes("/_next/") || html.includes("__NEXT_DATA__") || html.includes("dataset.notch")) return "starting";
+    if (html.includes("<title>Jarvis</title>") || html.includes("/_next/") || html.includes("__NEXT_DATA__") || html.includes("dataset.notch")) {
+      return trustedJarvisListener(port) ? "starting" : "foreign";
+    }
     return "foreign";
   } catch {
     return "starting";

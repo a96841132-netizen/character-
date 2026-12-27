@@ -1,9 +1,16 @@
 const { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, screen, session, shell } = require("electron");
-const { pidPath, writePid, clearPid } = require("./state.js");
+const { pidPath, writePid, clearPid, trustedJarvisListener } = require("./state.js");
 
 const ELECTRON_PID_PATH = pidPath("electron.pid");
 
-const PAGE = localPage(process.env.JARVIS_URL || "http://127.0.0.1:3000");
+let PAGE = "";
+try {
+  PAGE = localPage(process.env.JARVIS_URL || "http://127.0.0.1:3000");
+} catch (error) {
+  console.error(error instanceof Error ? error.message : error);
+  app.exit(1);
+  process.exit(1);
+}
 const PAGE_ORIGIN = new URL(PAGE).origin;
 const SHORTCUT = "Alt+Control+J";
 const CLOSED = { width: 620, height: 600 };
@@ -18,6 +25,10 @@ function localPage(value) {
   const url = new URL(value);
   if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.username || url.password) {
     throw new Error("Jarvis only loads from http://127.0.0.1.");
+  }
+  const port = Number(url.port || 80);
+  if (!trustedJarvisListener(port)) {
+    throw new Error("Jarvis only loads from its own local server.");
   }
   return url.origin;
 }

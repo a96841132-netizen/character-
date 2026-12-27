@@ -119,4 +119,94 @@ function ownedProcess(pid) {
   }
 }
 
-module.exports = { pidPath, readPid, writePid, clearPid, readPrivate, writePrivate, clearPrivate, ownedProcess };
+function processCommand(pid) {
+  try {
+    if (process.platform === "linux") return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
+    const { execFileSync } = require("node:child_process");
+    if (process.platform === "win32") {
+      return execFileSync("powershell", ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`], { encoding: "utf8" });
+    }
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
+  } catch {
+    return "";
+  }
+}
+
+function linuxListenerPid(port) {
+  const want = port.toString(16).toUpperCase().padStart(4, "0");
+  let inode = "";
+  for (const file of ["/proc/net/tcp", "/proc/net/tcp6"]) {
+    let text = "";
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n").slice(1)) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 10 || parts[3] !== "0A") continue;
+      const localPort = (parts[1].split(":")[1] || "").toUpperCase();
+      if (localPort === want) {
+        inode = parts[9];
+        break;
+      }
+    }
+    if (inode) break;
+  }
+  if (!inode) return 0;
+  for (const name of fs.readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    let fds = [];
+    try {
+      fds = fs.readdirSync(`/proc/${name}/fd`);
+    } catch {
+      continue;
+    }
+    for (const fd of fds) {
+      try {
+        if (fs.readlinkSync(`/proc/${name}/fd/${fd}`) === `socket:[${inode}]`) return Number(name);
+      } catch {
+        // The process exited while its sockets were being read.
+      }
+    }
+  }
+  return 0;
+}
+
+function listenerPid(port) {
+  if (process.platform === "linux") return linuxListenerPid(port);
+  const { execFileSync } = require("node:child_process");
+  try {
+    if (process.platform === "win32") {
+      const out = execFileSync("powershell", ["-NoProfile", "-Command", `(Get-NetTCPConnection -LocalPort ${port} -State Listen | Select-Object -First 1 -ExpandProperty OwningProcess)`], { encoding: "utf8" });
+      return Number(out.trim()) || 0;
+    }
+    const out = execFileSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], { encoding: "utf8" });
+    return Number(out.trim().split("\n")[0]) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function looksLikeNext(pid) {
+  const command = processCommand(pid);
+  if (!/next-server/i.test(command) && !command.includes("node_modules/next") && !command.includes("node_modules\\next") && !/(?:^|[\\/\s])next(?:\.cmd|\.js)?(?:\s|$)/i.test(command)) {
+    return false;
+  }
+  if (process.platform !== "linux") return true;
+  try {
+    const exe = fs.readlinkSync(`/proc/${pid}/exe`);
+    return /(?:^|[\\/])node(?:\.exe)?$/i.test(exe) || /next/i.test(exe);
+  } catch {
+    return false;
+  }
+}
+
+function trustedJarvisListener(port) {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return false;
+  const pid = listenerPid(port);
+  if (!pid || !ownedProcess(pid)) return false;
+  return looksLikeNext(pid);
+}
+
+module.exports = { pidPath, readPid, writePid, clearPid, readPrivate, writePrivate, clearPrivate, ownedProcess, trustedJarvisListener };
