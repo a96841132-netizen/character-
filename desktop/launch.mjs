@@ -292,7 +292,14 @@ async function finish(code) {
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
   }
-  if (server || !electronStillRunning()) stopServer();
+  if (server) stopServer();
+  else if (code !== 2) {
+    const started = Date.now();
+    while (code !== 0 && !electronStillRunning() && Date.now() - started < 3000) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (!electronStillRunning()) stopServer();
+  }
   if (lock) lock.close();
   process.exit(code === 2 ? 0 : (code ?? 0));
 }
