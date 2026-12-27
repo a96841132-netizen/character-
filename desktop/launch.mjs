@@ -116,7 +116,8 @@ function holdLock() {
 }
 
 async function waitForLockOrJarvis() {
-  while (true) {
+  const started = Date.now();
+  while (Date.now() - started < 180000) {
     const lock = await holdLock();
     if (lock) return { lock, port: await findJarvis() };
     if (jarvisElectronRunning()) {
@@ -125,6 +126,7 @@ async function waitForLockOrJarvis() {
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
+  return { lock: null, port: null };
 }
 
 function electronStillRunning() {
