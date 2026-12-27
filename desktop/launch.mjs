@@ -1,11 +1,11 @@
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import net from "node:net";
 
 const require = createRequire(import.meta.url);
 const electron = require("electron");
-const { pidPath, readPid, writePid, clearPid, ownedProcess } = require("./state.js");
+const { pidPath, readPid, clearPid, readPrivate, writePrivate, clearPrivate, ownedProcess } = require("./state.js");
 const FIRST_PORT = 3000;
 const LAST_PORT = 3019;
 const LOCK_PORT = 39271;
@@ -134,16 +134,56 @@ function electronStillRunning() {
   }
 }
 
-function desktopServerPid() {
-  const pid = readPid(SERVER_PID_PATH);
-  if (!processAlive(pid) || !ownedProcess(pid)) return 0;
-  if (process.platform !== "linux") return pid;
+function processCommand(pid) {
   try {
-    const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
-    return cmd.includes("npm") || cmd.includes("next") ? pid : 0;
+    if (process.platform === "linux") return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
+    if (process.platform === "win32") {
+      return execFileSync("powershell", ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`], { encoding: "utf8" });
+    }
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
   } catch {
-    return 0;
+    return "";
   }
+}
+
+function processStartTime(pid) {
+  try {
+    if (process.platform === "linux") {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      return fields[19] || "";
+    }
+    if (process.platform === "win32") {
+      return execFileSync("powershell", ["-NoProfile", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CreationDate`], { encoding: "utf8" }).trim();
+    }
+    return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8" }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function readServerRecord() {
+  const [pidText, portText, start = ""] = readPrivate(SERVER_PID_PATH).trim().split("\n");
+  const pid = Number(pidText);
+  const recordedPort = Number(portText);
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(recordedPort)) return null;
+  return { pid, port: recordedPort, start };
+}
+
+function desktopServerPid() {
+  const record = readServerRecord();
+  if (!record || record.port !== port) return 0;
+  if (!processAlive(record.pid) || !ownedProcess(record.pid)) return 0;
+  const start = processStartTime(record.pid);
+  if (!record.start || !start || start !== record.start) return 0;
+  const cmd = processCommand(record.pid);
+  const marked = cmd.includes("npm") || cmd.includes("next");
+  const local = cmd.includes("127.0.0.1") && cmd.includes(`--port ${record.port}`);
+  return marked && local ? record.pid : 0;
+}
+
+function rememberServer(pid, serverPort) {
+  writePrivate(SERVER_PID_PATH, `${pid}\n${serverPort}\n${processStartTime(pid)}\n`);
 }
 
 function stopPid(pid) {
@@ -167,8 +207,8 @@ function stopServer() {
   if (server?.pid && server.exitCode === null) stopPid(server.pid);
   const recorded = desktopServerPid();
   if (recorded) stopPid(recorded);
-  if (server?.pid) clearPid(SERVER_PID_PATH, server.pid);
-  else if (recorded) clearPid(SERVER_PID_PATH, recorded);
+  const record = readServerRecord();
+  if (record && (record.pid === server?.pid || record.pid === recorded || !processAlive(record.pid))) clearPrivate(SERVER_PID_PATH);
 }
 
 let lock = await holdLock();
@@ -201,22 +241,31 @@ let url = origin(port);
 
 if (!(await jarvisReady(url))) {
   if (!lock) {
-    console.error("Jarvis did not start.");
-    process.exit(1);
-  }
-  server = spawn("npm", ["run", "dev", "--", "--hostname", "127.0.0.1", "--port", String(port)], {
-    stdio: "inherit",
-    shell: process.platform === "win32",
-    detached: process.platform !== "win32",
-  });
-  if (server.pid) writePid(SERVER_PID_PATH, server.pid);
-  try {
-    await waitForServer(url);
-  } catch (error) {
-    stopServer();
-    lock.close();
-    console.error(error instanceof Error ? error.message : error);
-    process.exit(1);
+    const started = Date.now();
+    let ready = false;
+    while (!ready && Date.now() - started < 5000) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      ready = await jarvisReady(url);
+    }
+    if (!ready) {
+      console.error("Jarvis did not start.");
+      process.exit(1);
+    }
+  } else {
+    server = spawn("npm", ["run", "dev", "--", "--hostname", "127.0.0.1", "--port", String(port)], {
+      stdio: "inherit",
+      shell: process.platform === "win32",
+      detached: process.platform !== "win32",
+    });
+    if (server.pid) rememberServer(server.pid, port);
+    try {
+      await waitForServer(url);
+    } catch (error) {
+      stopServer();
+      lock.close();
+      console.error(error instanceof Error ? error.message : error);
+      process.exit(1);
+    }
   }
 }
 
@@ -243,7 +292,7 @@ async function finish(code) {
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
   }
-  if (code !== 2 || server) stopServer();
+  if (server || !electronStillRunning()) stopServer();
   if (lock) lock.close();
   process.exit(code === 2 ? 0 : (code ?? 0));
 }

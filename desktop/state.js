@@ -59,6 +59,44 @@ function writePid(file, pid) {
   }
 }
 
+function readPrivate(file) {
+  let fd;
+  try {
+    const before = fs.lstatSync(file);
+    if (!ownedFile(before)) return "";
+    fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW);
+    const st = fs.fstatSync(fd);
+    if (!ownedFile(st)) return "";
+    return fs.readFileSync(fd, "utf8");
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function writePrivate(file, text) {
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | NOFOLLOW, 0o600);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!ownedFile(st)) throw new Error("Jarvis state file is not private.");
+    fs.fchmodSync(fd, 0o600);
+    fs.writeSync(fd, String(text));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function clearPrivate(file) {
+  try {
+    const st = fs.lstatSync(file);
+    if (!ownedFile(st)) return;
+    fs.unlinkSync(file);
+  } catch {
+    // A later launch can replace a leftover state file.
+  }
+}
+
 function clearPid(file, pid) {
   try {
     if (readPid(file) !== pid) return;
@@ -81,4 +119,4 @@ function ownedProcess(pid) {
   }
 }
 
-module.exports = { pidPath, readPid, writePid, clearPid, ownedProcess };
+module.exports = { pidPath, readPid, writePid, clearPid, readPrivate, writePrivate, clearPrivate, ownedProcess };
