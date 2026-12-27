@@ -9,7 +9,7 @@ npm install
 npm run dev
 ```
 
-Open [http://127.0.0.1:3000](http://127.0.0.1:3000). The local server answers only requests from this user.
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000). The local server answers only this user, and only from the Jarvis page.
 
 To keep Jarvis at the top of the laptop, run:
 

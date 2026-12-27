@@ -313,6 +313,16 @@ function internalTrusted() {
   return true;
 }
 
+function localPageRequest(req) {
+  const host = String(req.headers.host || "").toLowerCase();
+  if (host !== `127.0.0.1:${port}`) return false;
+  const origin = req.headers.origin;
+  if (origin && origin !== `http://127.0.0.1:${port}`) return false;
+  const site = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (site && site !== "same-origin" && site !== "none") return false;
+  return true;
+}
+
 function peerOwnedByUs(req) {
   const socket = req.socket;
   if (socket.jarvisPeerChecked) return socket.jarvisPeerAllowed;
@@ -327,9 +337,10 @@ function peerOwnedByUs(req) {
 }
 
 async function proxy(req, res) {
-  if (!peerOwnedByUs(req)) {
+  if (!peerOwnedByUs(req) || !localPageRequest(req)) {
     res.writeHead(403, { "content-type": "text/plain" });
     res.end("Jarvis only answers this user.");
+    req.resume();
     return;
   }
   if (!internalTrusted()) {
@@ -365,7 +376,7 @@ function gatedHeaders(req) {
 }
 
 gate.on("upgrade", (req, socket, head) => {
-  if (!peerOwnedByUs(req)) {
+  if (!peerOwnedByUs(req) || !localPageRequest(req)) {
     socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
     socket.destroy();
     return;

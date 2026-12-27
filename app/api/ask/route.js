@@ -17,6 +17,11 @@ export async function POST(request) {
     return Response.json({ error: "Too many questions. Wait a few minutes and try again." }, { status: 429 });
   }
 
+  const contentType = (request.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+  if (contentType !== "application/json") {
+    return Response.json({ error: "Send a JSON question." }, { status: 415 });
+  }
+
   const raw = await request.text();
   if (raw.length > MAX_BODY) {
     return Response.json({ error: "That page image is too large. Capture a smaller view and try again." }, { status: 413 });
