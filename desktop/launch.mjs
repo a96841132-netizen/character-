@@ -138,6 +138,55 @@ function electronStillRunning() {
   }
 }
 
+function mainElectronCommand(command) {
+  return command.startsWith(electron) && !command.includes("--type=");
+}
+
+function jarvisElectronProcess() {
+  if (process.platform === "linux") {
+    for (const name of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      if (!ownedProcess(pid)) continue;
+      try {
+        const command = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
+        if (mainElectronCommand(command)) return true;
+      } catch {
+        // The process exited while its command line was being read.
+      }
+    }
+    return false;
+  }
+  try {
+    const out = process.platform === "win32"
+      ? execFileSync("powershell", ["-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"], { encoding: "utf8" })
+      : execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" });
+    for (const line of out.split("\n")) {
+      const trimmed = line.trim();
+      const space = trimmed.indexOf(" ");
+      if (space < 0) continue;
+      const pid = Number(trimmed.slice(0, space));
+      const command = trimmed.slice(space + 1);
+      if (pid && ownedProcess(pid) && mainElectronCommand(command)) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function jarvisElectronRunning() {
+  return electronStillRunning() || jarvisElectronProcess();
+}
+
+async function otherLauncherActive() {
+  if (lock) return false;
+  const probe = await holdLock();
+  if (!probe) return true;
+  probe.close();
+  return false;
+}
+
 function processCommand(pid) {
   try {
     if (process.platform === "linux") return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
@@ -289,20 +338,16 @@ async function finish(code) {
   finishing = true;
   if (code === 2 && server) {
     const started = Date.now();
-    while (!electronStillRunning() && Date.now() - started < 5000) {
+    while (!jarvisElectronRunning() && Date.now() - started < 15000) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    while (electronStillRunning()) {
+    while (jarvisElectronRunning()) {
       await new Promise((resolve) => setTimeout(resolve, 400));
     }
   }
   if (server) stopServer();
   else if (code !== 2) {
-    const started = Date.now();
-    while (code !== 0 && !electronStillRunning() && Date.now() - started < 3000) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    if (!electronStillRunning()) stopServer();
+    if (!jarvisElectronRunning() && !(await otherLauncherActive())) stopServer();
   }
   if (lock) lock.close();
   process.exit(code === 2 ? 0 : (code ?? 0));
